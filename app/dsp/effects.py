@@ -23,6 +23,9 @@ def eq(x: np.ndarray, bands: list[tuple[str, float, float, float]]) -> np.ndarra
 
     Filters along axis 0, so mono and stereo both work; the dtype is kept.
     """
+    # Memory exception: sosfilt runs in float64 (a float64 pass plus the float32
+    # copy, about 3x the input at peak). The accuracy matters for low-frequency
+    # biquads, whose poles sit very close to the unit circle.
     if not bands:
         return x.copy()
     sos = np.vstack([biquad(kind, f0, gain_db, q) for kind, f0, gain_db, q in bands])
@@ -97,7 +100,9 @@ def compressor(
     ``sidechain`` signal when given (same length). ``threshold_db`` and
     ``knee_db`` are in dB, ``ratio`` is x:1, times in ms. The gain is smoothed in
     dB with ``attack_ms`` (more reduction) and ``release_ms`` (less reduction)
-    and ``makeup_db`` is added after.
+    and ``makeup_db`` is added after. The 10 ms detector window means about
+    5-10 ms of a transient passes before the gain follows at a 5 ms attack:
+    this is deliberate, it keeps the punch.
     """
     if ratio < 1.0:
         raise ValueError("ratio must be >= 1")
@@ -128,7 +133,9 @@ def saturate(x: np.ndarray, drive_db: float, mix: float) -> np.ndarray:
 
     ``drive_db`` is the pre-gain in dB and ``mix`` the wet amount (0 dry, 1
     saturated). The output gain is set so a -20 dBFS (0.1 peak) sine keeps its
-    RMS at any drive; louder material is still squashed.
+    RMS at any drive; louder material is still squashed, and since the
+    compensation is calibrated at -20 dBFS, hot inputs come out quieter than they
+    went in. There is no oversampling, so strong drive can alias.
     """
     drive = 10.0 ** (drive_db / 20.0)
     ref = np.sin(np.linspace(0.0, 2.0 * np.pi, 4096, endpoint=False))
@@ -218,15 +225,48 @@ def _primes(lo: int, hi: int) -> list[int]:
 _FDN_PRIMES = _primes(1000, 4500)
 
 
+def _is_prime(v: int) -> bool:
+    """Trial-division primality test (lengths are a few thousand at most)."""
+    return v > 1 and all(v % q for q in range(2, int(v**0.5) + 1))
+
+
+def _nearest_prime(v: int, taken: set[int]) -> int:
+    """The prime closest to ``v`` that is not in ``taken``."""
+    for off in range(0, v + 2):
+        for cand in (v - off, v + off):
+            if cand not in taken and _is_prime(cand):
+                return cand
+    raise ValueError("no prime found")
+
+
 def _line_lengths(n_lines: int, size: float) -> np.ndarray:
-    """``n_lines`` primes spread over 1000-4500 samples, scaled by ``size``."""
+    """``n_lines`` primes spread over 1000-4500 samples, scaled by ``size``.
+
+    Each scaled length is moved to the nearest unused prime so the lines stay
+    mutually coprime at any ``size``.
+    """
     idx = np.linspace(0, len(_FDN_PRIMES) - 1, n_lines).round().astype(int)
-    return np.maximum(np.round(np.array(_FDN_PRIMES)[idx] * size).astype(np.int64), 2)
+    taken: set[int] = set()
+    out = []
+    for base in np.array(_FDN_PRIMES)[idx]:
+        p = _nearest_prime(max(int(round(base * size)), 2), taken)
+        taken.add(p)
+        out.append(p)
+    return np.array(out, np.int64)
+
+
+# Input diffusion: four series Schroeder allpasses (coprime, ~5-20 ms at 44.1 kHz).
+_DIFFUSER_LENGTHS = np.array([233, 389, 607, 853], np.int64)
+_DIFFUSER_GAIN = 0.65
 
 
 @njit(cache=True)
-def _fdn_loop(x, lengths, gains, damp, tap_l, tap_r, pre, in_gain, out_gain):
-    """Feedback delay network: ``lengths`` lines, normalised Hadamard mixing."""
+def _fdn_loop(x, lengths, gains, damp, tap_l, tap_r, pre, in_gain, out_gain, ap_len, ap_g):
+    """Feedback delay network: ``lengths`` lines, normalised Hadamard mixing.
+
+    The mono input goes through the predelay and then the series allpass
+    diffuser (``ap_len`` samples, gain ``ap_g``) before entering the lines.
+    """
     n = x.shape[0]
     lines = lengths.shape[0]
     out = np.zeros((n, 2), np.float32)
@@ -235,6 +275,8 @@ def _fdn_loop(x, lengths, gains, damp, tap_l, tap_r, pre, in_gain, out_gain):
     lp = np.zeros(lines)
     d = np.zeros(lines)
     pre_buf = np.zeros(max(pre, 1))
+    ap_buf = np.zeros((ap_len.shape[0], ap_len.max()))
+    ap_pos = np.zeros(ap_len.shape[0], np.int64)
     ppos = 0
     norm = 1.0 / np.sqrt(lines)
     for i in range(n):
@@ -246,6 +288,14 @@ def _fdn_loop(x, lengths, gains, damp, tap_l, tap_r, pre, in_gain, out_gain):
             ppos += 1
             if ppos == pre:
                 ppos = 0
+        for a in range(ap_len.shape[0]):
+            delayed = ap_buf[a, ap_pos[a]]
+            w = m + ap_g * delayed
+            ap_buf[a, ap_pos[a]] = w
+            m = delayed - ap_g * w
+            ap_pos[a] += 1
+            if ap_pos[a] == ap_len[a]:
+                ap_pos[a] = 0
         ol = 0.0
         orr = 0.0
         for k in range(lines):
@@ -290,7 +340,10 @@ def fdn_reverb(
     the same length, so the tail is cut at the end of the input. ``decay_s`` is
     the RT60 in seconds, ``predelay_ms`` in ms, ``damping`` in [0, 1) is a
     one-pole lowpass per line (0 = bright) and ``size`` scales the prime line
-    lengths (1000-4500 samples). ``n_lines`` must be 4 or 8 (power of two).
+    lengths (1000-4500 samples, each moved to the nearest prime). ``n_lines``
+    must be 4 or 8 (power of two). The input first passes four series allpass
+    diffusers (5-20 ms) so even 4 lines give a dense, decorrelated onset.
+    RT60 runs slightly long when ``damping`` is above 0.9.
     """
     if n_lines not in (4, 8):
         raise ValueError("n_lines must be 4 or 8")
@@ -308,7 +361,7 @@ def fdn_reverb(
     pre = int(predelay_ms * 1e-3 * SR)
     return _fdn_loop(
         np.ascontiguousarray(x, dtype=np.float32), lengths, gains, damping, tap_l, tap_r, pre,
-        1.0 / np.sqrt(n_lines), 1.0 / np.sqrt(n_lines),
+        1.0 / np.sqrt(n_lines), 1.0 / np.sqrt(n_lines), _DIFFUSER_LENGTHS, _DIFFUSER_GAIN,
     )
 
 
@@ -318,7 +371,7 @@ def fdn_reverb(
 
 
 @njit(cache=True)
-def _duck_loop(kick, floor, release_coef):
+def _duck_loop(kick, floor, release_coef, peak):
     """Peak follower with instant attack and exponential release, mapped to a gain."""
     n = kick.shape[0]
     out = np.empty(n, np.float32)
@@ -326,7 +379,7 @@ def _duck_loop(kick, floor, release_coef):
     for i in range(n):
         a = abs(kick[i])
         env = a if a > env else env * release_coef
-        e = env if env < 1.0 else 1.0
+        e = env / peak
         out[i] = 1.0 - (1.0 - floor) * e
     return out
 
@@ -335,8 +388,13 @@ def duck_envelope(kick: np.ndarray, depth_db: float, release_ms: float) -> np.nd
     """Sidechain gain curve for a mono ``kick`` signal (float32, same length).
 
     Envelope follower on |kick| (instant attack, exponential release of
-    ``release_ms``) mapped to a gain from 1 (silent kick) down to
-    ``10**(-depth_db/20)`` when the kick reaches full scale.
+    ``release_ms``), normalised by its maximum over the input so every kick peak
+    ducks by the full ``depth_db`` whatever the kick level: the gain runs from 1
+    down to ``10**(-depth_db/20)`` at the loudest peak. A silent kick gives 1.
     """
+    kick = np.ascontiguousarray(kick, dtype=np.float32)
+    peak = float(max(kick.max(initial=0.0), -kick.min(initial=0.0)))
+    if peak <= 0.0:
+        return np.ones(kick.shape[0], np.float32)
     release = float(np.exp(-1.0 / max(release_ms * 1e-3 * SR, 1.0)))
-    return _duck_loop(np.ascontiguousarray(kick, dtype=np.float32), 10.0 ** (-depth_db / 20.0), release)
+    return _duck_loop(kick, 10.0 ** (-depth_db / 20.0), release, peak)

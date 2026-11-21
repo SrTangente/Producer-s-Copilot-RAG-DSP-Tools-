@@ -142,3 +142,43 @@ def test_delay_ping_pong_alternates_and_feedback_clamped():
     long[0] = 1
     runaway = delay(long, 120, 0.25, 5.0, 20, 20000)
     assert np.isfinite(runaway).all() and np.abs(runaway[-SR:]).max() < 0.1
+
+
+def test_duck_envelope_is_independent_of_kick_level():
+    k = np.zeros(SR, np.float32)
+    k[0:2000] = 0.5
+    g = duck_envelope(k, depth_db=8, release_ms=150)
+    assert 20 * np.log10(g[1000]) == pytest.approx(-8, abs=1)
+    assert g.min() >= 10 ** (-8 / 20) - 1e-6
+
+
+def test_duck_envelope_silent_kick_is_unity():
+    g = duck_envelope(np.zeros(SR, np.float32), depth_db=8, release_ms=150)
+    assert g.dtype == np.float32 and g.shape == (SR,) and np.all(g == 1.0)
+
+
+def _impulse_wet(n_lines: int, decay_s: float = 0.5) -> np.ndarray:
+    imp = np.zeros((SR, 2), np.float32)
+    imp[0] = 1
+    return fdn_reverb(imp, decay_s, 0, 0.0, 1.0, n_lines)
+
+
+@pytest.mark.parametrize("n_lines", [4, 8])
+def test_reverb_input_diffusion_gives_dense_onset(n_lines):
+    wet = _impulse_wet(n_lines)
+    first_100ms = np.abs(wet[: SR // 10, 0])
+    assert (first_100ms > 1e-3 * np.abs(wet).max()).sum() >= 150
+
+
+@pytest.mark.parametrize("n_lines", [4, 8])
+def test_reverb_tail_channels_are_decorrelated(n_lines):
+    tail = _impulse_wet(n_lines)[int(0.2 * SR): SR // 2]
+    assert abs(np.corrcoef(tail[:, 0], tail[:, 1])[0, 1]) < 0.35
+
+
+def test_reverb_line_lengths_stay_prime_and_distinct_when_scaled():
+    from app.dsp.effects import _is_prime, _line_lengths
+
+    for size in (0.5, 0.83, 1.0, 1.7):
+        lengths = _line_lengths(8, size)
+        assert len(set(lengths.tolist())) == 8 and all(_is_prime(int(v)) for v in lengths)
