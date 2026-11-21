@@ -61,3 +61,17 @@ def has_peak_near(x: np.ndarray, hz: float, tol_hz: float = 10.0, min_db: float 
 def rms(x: np.ndarray) -> float:
     """Root-mean-square level."""
     return float(np.sqrt(np.mean(np.square(x, dtype=np.float64))))
+
+
+def rt60(x: np.ndarray, sr: int = SR) -> float:
+    """Reverberation time (s) of an impulse response.
+
+    Schroeder backward integration of the squared signal; the decay slope is a
+    least-squares line fitted between -5 and -35 dB and extrapolated to -60 dB.
+    """
+    energy = np.cumsum(np.square(x, dtype=np.float64)[::-1])[::-1]
+    edc = 10 * np.log10(energy / energy[0] + 1e-30)
+    sel = (edc <= -5.0) & (edc >= -35.0)
+    t = np.arange(x.size)[sel] / sr
+    slope = np.polyfit(t, edc[sel], 1)[0]
+    return float(-60.0 / slope)
