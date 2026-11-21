@@ -1,3 +1,6 @@
+import tracemalloc
+import warnings
+
 import numpy as np
 import pytest
 
@@ -146,3 +149,75 @@ def test_karplus_decays_and_brightness_darkens():
     dark = KarplusStrong(0.1, 0.998, 0.2).render([Note(0, 2, 52, 1)], 60, 2 * SR)
     assert centroid(dark[:8000]) < centroid(bright[:8000])
     assert np.abs(bright[-4000:]).max() < np.abs(bright[:4000]).max()
+
+
+def test_glide_simultaneous_notes_are_deterministic_and_finite():
+    synth = _saw(glide=0.1)
+    notes = [Note(0, 1, 48, 1), Note(0, 1, 60, 1)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        runs = [synth.render(notes, 60, SR) for _ in range(3)]
+    assert np.isfinite(runs[0]).all()
+    for r in runs[1:]:
+        np.testing.assert_array_equal(runs[0], r)
+    assert peak_hz(runs[0][: SR // 2]) == pytest.approx(261.6, abs=3)  # the highest note wins
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _saw(glide=0.1).render([Note(1, 1, 60, 1), Note(1, 1, 48, 1)], 60, 3 * SR)  # either order
+
+
+def _peak_mb(fn):
+    tracemalloc.start()
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1] / 1e6
+    finally:
+        tracemalloc.stop()
+
+
+def test_fm_memory_is_flat_for_long_notes():
+    fm = FM([1.0, 2.0, 3.0, 4.0], [0, 1, 1, 1], (0.01, 0.1, 0.8, 0.5), (0.01, 0.1, 0.8, 0.5))
+    n = 60 * SR
+    assert _peak_mb(lambda: fm.render([Note(0, 60, 57, 1)], 60, n)) < 40
+
+
+def test_subtractive_memory_is_bounded_for_long_notes():
+    s = Subtractive(["saw", "square"], 5, 15, 3000, 0.5, 0.7, (0.01, 0.1, 0.8, 0.5), (0.01, 0.5, 0.5, 0.5))
+    n = 90 * SR
+    assert _peak_mb(lambda: s.render([Note(0, 90, 45, 1)], 60, n)) < 80
+
+
+def test_legato_velocity_change_does_not_click():
+    sine = Subtractive(["sine"], 1, 0, 16000, 0, 0.7, (0.001, 0, 1, 0.05), (0, 0, 0, 0), glide=0.01)
+    y = sine.render([Note(0, 1, 57, 0.2), Note(0.5, 1, 57, 1.0)], 60, 2 * SR)
+    assert np.abs(np.diff(y[int(0.45 * SR): int(0.6 * SR)])).max() < 0.05
+
+
+def test_amp_envelope_zero_attack_and_release_do_not_click():
+    y = Subtractive(["sine"], 1, 0, 16000, 0, 0.7, (0, 0, 1, 0), (0, 0, 0, 0)).render([Note(0, 0.5, 57, 1)], 120, SR)
+    assert np.abs(np.diff(y)).max() < 0.1
+    f = FM([1.0], [0.0], (0, 0, 1, 0), (0, 0, 0, 0)).render([Note(0, 0.5, 57, 1)], 120, SR)
+    assert np.abs(np.diff(f)).max() < 0.1
+
+
+def test_automated_cutoff_is_floored_at_80_hz():
+    s = _saw(cutoff=100)
+    y = s.render([Note(0, 1, 45, 1)], 60, SR, {"cutoff": np.zeros(SR)})
+    assert np.isfinite(y).all() and np.abs(y[SR // 2 :]).max() > 1e-4  # not filtered to silence
+
+
+def test_karplus_level_is_similar_across_pitch():
+    def rms(midi):
+        y = KarplusStrong(0.6, 0.996, 0.2).render([Note(0, 2, midi, 1.0)], 60, 2 * SR)
+        return float(np.sqrt(np.mean(y[:2000] ** 2)))
+
+    assert abs(20 * np.log10(rms(28) / rms(76))) < 3
+    saw = float(np.sqrt(np.mean(_saw().render([Note(0, 1, 52, 1.0)], 60, SR)[:4000] ** 2)))
+    assert abs(20 * np.log10(rms(52) / saw)) < 6
+
+
+def test_karplus_note_is_the_same_in_any_context():
+    ks = KarplusStrong(0.6, 0.99, 0.2)
+    a = ks.render([Note(1, 1, 60, 1)], 60, 3 * SR)
+    b = ks.render([Note(0, 0.5, 48, 1), Note(1, 1, 60, 1)], 60, 3 * SR)
+    np.testing.assert_allclose(b[SR:], a[SR:] + ks.render([Note(0, 0.5, 48, 1)], 60, 3 * SR)[SR:], atol=1e-6)

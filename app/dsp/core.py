@@ -205,8 +205,10 @@ def svf(x: np.ndarray, cutoff: np.ndarray | float, q: float, mode: Literal["lp",
         raise ValueError(f"unknown mode {mode!r}")
     if q <= 0:
         raise ValueError("q must be > 0")
-    x = np.ascontiguousarray(x, dtype=np.float64)
-    fc = np.broadcast_to(np.asarray(cutoff, np.float64), x.shape)
+    # float32 input and cutoff are used as they are (no float64 copies of long buffers)
+    x = np.ascontiguousarray(x, dtype=np.float32 if x.dtype == np.float32 else np.float64)
+    fc = np.asarray(cutoff)
+    fc = np.broadcast_to(fc if fc.dtype == np.float32 else fc.astype(np.float64), x.shape)
     return _svf_loop(x, np.ascontiguousarray(fc), 1.0 / q, _SVF_MODES[mode], float(SR))
 
 
