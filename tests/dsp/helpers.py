@@ -28,3 +28,31 @@ def gain_db_at(sos: np.ndarray, hz: float, sr: int = SR) -> float:
     """Magnitude response (dB) of an SOS filter at one frequency."""
     _, h = sosfreqz(sos, worN=[hz], fs=sr)
     return float(20 * np.log10(np.abs(h[0]) + 1e-20))
+
+
+def cents(f: float, ref: float) -> float:
+    """Absolute pitch distance in cents between two frequencies."""
+    return float(abs(1200.0 * np.log2(f / ref)))
+
+
+def centroid(x: np.ndarray, sr: int = SR) -> float:
+    """Spectral centroid (Hz) of the Hann-windowed magnitude spectrum."""
+    mag = np.abs(np.fft.rfft(x * np.hanning(x.size)))
+    freqs = np.fft.rfftfreq(x.size, 1.0 / sr)
+    return float((freqs * mag).sum() / (mag.sum() + 1e-20))
+
+
+def has_peak_near(x: np.ndarray, hz: float, tol_hz: float = 10.0, min_db: float = 15.0, sr: int = SR) -> bool:
+    """True if the spectrum has a peak within ``tol_hz`` of ``hz``.
+
+    The peak must stand ``min_db`` above the median magnitude of the +-500 Hz
+    neighbourhood (the band within ``tol_hz`` excluded), so a mere skirt of a
+    stronger neighbour does not count.
+    """
+    mag = np.abs(np.fft.rfft(x * np.hanning(x.size)))
+    freqs = np.fft.rfftfreq(x.size, 1.0 / sr)
+    near = np.abs(freqs - hz) <= tol_hz
+    around = (np.abs(freqs - hz) <= 500.0) & ~near
+    if not near.any() or not around.any():
+        return False
+    return bool(mag[near].max() >= np.median(mag[around]) * 10.0 ** (min_db / 20.0))
