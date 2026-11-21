@@ -2,7 +2,7 @@ import numpy as np
 import pyloudnorm as pyln
 import pytest
 
-from app.tools import AudioLoadError, analyze_audio, loudness_range
+from app.tools import AudioLoadError, LoudnessMeter, analyze_audio, loudness_range
 from tests.conftest import SR, drum_loop
 
 
@@ -41,6 +41,17 @@ def test_loudness_and_peak_of_sine(make_wav):
     assert metrics["lra"] == pytest.approx(0.0, abs=0.1)
     assert metrics["true_peak_dbfs"] == pytest.approx(-6.02, abs=0.1)
     assert metrics["clipped_samples"] == 0
+
+
+def test_short_term_loudness_is_one_value_per_second_and_follows_level():
+    sr = 16000
+    t = np.arange(sr * 10) / sr
+    tone_ = np.sin(2 * np.pi * 1000 * t)
+    meter = LoudnessMeter(sr, 1)
+    meter.add(np.concatenate([0.05 * tone_[:5 * sr], 0.5 * tone_[5 * sr:]])[:, None])
+    values = meter.short_term()
+    assert len(values) == 8 and values[-1] - values[0] == pytest.approx(20, abs=1)
+    assert LoudnessMeter(sr, 1).short_term() == []
 
 
 def test_loudness_range_reflects_level_changes():

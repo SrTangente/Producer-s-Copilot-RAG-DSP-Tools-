@@ -156,6 +156,14 @@ class LoudnessMeter:
         power = power[_to_lufs(power) > gate]
         return float(_to_lufs(np.mean(power))) if power.size else -70.0
 
+    def short_term(self) -> list[float]:
+        """Short-term loudness (3 s window every second) in LUFS, floored at -70."""
+        bins = self._bins.means()
+        if bins.size < 30:
+            return []
+        values = _to_lufs(_sliding_mean(bins, 30, 10))
+        return [float(v) for v in np.maximum(values, -70.0)]
+
     def loudness_range(self) -> float:
         bins = self._bins.means()
         if bins.size < 30:
