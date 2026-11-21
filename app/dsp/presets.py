@@ -23,53 +23,162 @@ class PresetMeta:
     duck: bool = False  # True: sidechained to the kick
 
 
-def _sub(quality: Quality, unison: int, **kw) -> Subtractive:
-    return Subtractive(unison=min(unison, quality.unison_voices), **kw)
+_VARIANTS = 4  # noise variants per drum piece (see DrumKit)
+
+
+def _subtractive(quality: Quality, unison: int, **patch) -> Subtractive:
+    """Subtractive voice with its unison capped by the quality profile."""
+    return Subtractive(unison=min(unison, quality.unison_voices), **patch)
+
+
+def _drum(name: str, piece, **params) -> DrumKit:
+    """Drum preset whose noise is seeded by the preset's own index (no shared noise between pieces)."""
+    return DrumKit(piece, params, seed=PRESET_NAMES.index(name) + 1, variants=_VARIANTS)
 
 
 # --- bass: sub is round and clean, reese is thick and growling, pluck is short, 808 is long ---
-def _sub_bass(q): return _sub(q, 1, osc_shapes=["sine", "triangle"], detune_cents=0, cutoff=500, env_amount=0.0, q=0.7, amp_env=(0.005, 0.1, 0.9, 0.12), filt_env=(0, 0, 0, 0))  # noqa: E501
-def _reese_bass(q): return _sub(q, 3, osc_shapes=["saw", "saw"], detune_cents=18, cutoff=900, env_amount=0.3, q=1.2, amp_env=(0.01, 0.2, 0.85, 0.2), filt_env=(0.05, 0.4, 0.4, 0.2))  # noqa: E501
-def _pluck_bass(q): return _sub(q, 1, osc_shapes=["saw", "square"], detune_cents=0, cutoff=450, env_amount=0.9, q=2.0, amp_env=(0.003, 0.18, 0.35, 0.1), filt_env=(0.001, 0.15, 0.0, 0.1))  # noqa: E501
-def _bass_808(_q): return DrumKit(bass808, dict(decay_ms=900, drive=2.5), pitched=True)  # long, round sine with a gentle growl  # noqa: E501
+def _sub_bass(quality: Quality) -> Instrument:
+    """Round, clean low sine/triangle."""
+    return _subtractive(
+        quality, 1, osc_shapes=["sine", "triangle"], detune_cents=0, cutoff=500, env_amount=0.0, q=0.7,
+        amp_env=(0.005, 0.1, 0.9, 0.12), filt_env=(0, 0, 0, 0))
+
+
+def _reese_bass(quality: Quality) -> Instrument:
+    """Thick, growling detuned saws."""
+    return _subtractive(
+        quality, 3, osc_shapes=["saw", "saw"], detune_cents=18, cutoff=900, env_amount=0.3, q=1.2,
+        amp_env=(0.01, 0.2, 0.85, 0.2), filt_env=(0.05, 0.4, 0.4, 0.2))
+
+
+def _pluck_bass(quality: Quality) -> Instrument:
+    """Short, punchy filtered pluck."""
+    return _subtractive(
+        quality, 1, osc_shapes=["saw", "square"], detune_cents=0, cutoff=450, env_amount=0.9, q=2.0,
+        amp_env=(0.003, 0.18, 0.35, 0.1), filt_env=(0.001, 0.15, 0.0, 0.1))
+
+
+def _bass_808(_quality: Quality) -> Instrument:
+    """Long, round decaying sine with a gentle growl; released at note end."""
+    return DrumKit(bass808, dict(decay_ms=900, drive=2.5), pitched=True)
 
 
 # --- pads: lush detuned saws, slow attack; glass is bright, airy and shimmering ---
-def _warm_pad(q): return _sub(q, 5, osc_shapes=["saw", "triangle"], detune_cents=14, cutoff=1400, env_amount=0.2, q=0.8, amp_env=(0.6, 0.5, 0.8, 1.2), filt_env=(0.8, 1.0, 0.5, 1.0))  # noqa: E501
-def _glass_pad(q): return _sub(q, 4, osc_shapes=["square", "sine"], detune_cents=8, cutoff=3500, env_amount=0.2, q=0.9, amp_env=(0.5, 0.5, 0.8, 1.5), filt_env=(0.6, 1.0, 0.6, 1.0))  # noqa: E501
+def _warm_pad(quality: Quality) -> Instrument:
+    """Lush, warm detuned saws with a slow attack."""
+    return _subtractive(
+        quality, 5, osc_shapes=["saw", "triangle"], detune_cents=14, cutoff=1400, env_amount=0.2, q=0.8,
+        amp_env=(0.6, 0.5, 0.8, 1.2), filt_env=(0.8, 1.0, 0.5, 1.0))
+
+
+def _glass_pad(quality: Quality) -> Instrument:
+    """Bright, airy, shimmering pad."""
+    return _subtractive(
+        quality, 4, osc_shapes=["square", "sine"], detune_cents=8, cutoff=3500, env_amount=0.2, q=0.9,
+        amp_env=(0.5, 0.5, 0.8, 1.5), filt_env=(0.6, 1.0, 0.6, 1.0))
 
 
 # --- leads: present and cutting, a touch of glide ---
-def _saw_lead(q): return _sub(q, 3, osc_shapes=["saw", "saw"], detune_cents=10, cutoff=3500, env_amount=0.5, q=1.0, amp_env=(0.01, 0.1, 0.8, 0.15), filt_env=(0.005, 0.2, 0.5, 0.2), glide=0.04)  # noqa: E501
-def _square_lead(q): return _sub(q, 2, osc_shapes=["square"], detune_cents=6, cutoff=2200, env_amount=0.4, q=0.9, amp_env=(0.01, 0.1, 0.8, 0.15), filt_env=(0.005, 0.15, 0.5, 0.15), glide=0.03)  # noqa: E501
+def _saw_lead(quality: Quality) -> Instrument:
+    """Present, cutting detuned saw lead."""
+    return _subtractive(
+        quality, 3, osc_shapes=["saw", "saw"], detune_cents=10, cutoff=3500, env_amount=0.5, q=1.0,
+        amp_env=(0.01, 0.1, 0.8, 0.15), filt_env=(0.005, 0.2, 0.5, 0.2), glide=0.04)
+
+
+def _square_lead(quality: Quality) -> Instrument:
+    """Hollow, reedy square lead (a single voice: stacked squares peak above 1.3)."""
+    return _subtractive(
+        quality, 1, osc_shapes=["square"], detune_cents=0, cutoff=1800, env_amount=0.4, q=0.8,
+        amp_env=(0.01, 0.1, 0.8, 0.15), filt_env=(0.005, 0.15, 0.5, 0.15), glide=0.03)
 
 
 # --- keys and plucks ---
-# Rhodes-like: 1:1 body with a short bright index burst and a faint 14:1 tine
-def _fm_epiano(_q): return FM([14.0, 1.0, 1.0], [0.0, 0.4, 2.5], env=(0.003, 1.2, 0.25, 0.35), index_env=(0.001, 0.25, 0.15, 0.3))  # noqa: E501
-# glassy inharmonic bell (1:3.5) that rings and dims
-def _fm_bell(_q): return FM([3.5, 1.0], [0.0, 3.5], env=(0.001, 2.0, 0.1, 1.5), index_env=(0.001, 1.5, 0.1, 1.0))
-def _ks_guitar(_q): return KarplusStrong(0.55, 0.996, 0.3)  # warm nylon-ish string
-def _ks_pluck(_q): return KarplusStrong(0.8, 0.992, 0.15)  # bright, short harp-like pluck
+def _fm_epiano(_quality: Quality) -> Instrument:
+    """Rhodes-like: 1:1 body with a short bright index burst and a faint 14:1 tine."""
+    return FM([14.0, 1.0, 1.0], [0.0, 0.4, 2.5], env=(0.003, 1.2, 0.25, 0.35), index_env=(0.001, 0.25, 0.15, 0.3))
+
+
+def _fm_bell(_quality: Quality) -> Instrument:
+    """Glassy inharmonic bell (1:3.5) that rings and dims."""
+    return FM([3.5, 1.0], [0.0, 3.5], env=(0.001, 2.0, 0.1, 1.5), index_env=(0.001, 1.5, 0.1, 1.0))
+
+
+def _ks_guitar(_quality: Quality) -> Instrument:
+    """Warm nylon-ish plucked string."""
+    return KarplusStrong(0.55, 0.996, 0.3)
+
+
+def _ks_pluck(_quality: Quality) -> Instrument:
+    """Bright, short harp-like pluck."""
+    return KarplusStrong(0.8, 0.992, 0.15)
 
 
 # --- drums ---
-def _kick_house(_q): return DrumKit(kick, dict(pitch_start=150, pitch_end=52, sweep_ms=35, decay_ms=320, click=0.25))  # punchy, 50-60 Hz body, short click  # noqa: E501
-def _kick_lofi(_q): return DrumKit(kick, dict(pitch_start=110, pitch_end=48, sweep_ms=60, decay_ms=380, click=0.04))  # soft and rounded  # noqa: E501
-def _kick_808(_q): return DrumKit(kick, dict(pitch_start=90, pitch_end=42, sweep_ms=80, decay_ms=900, click=0.08))  # long sub boom  # noqa: E501
-def _kick_dnb(_q): return DrumKit(kick, dict(pitch_start=200, pitch_end=60, sweep_ms=20, decay_ms=180, click=0.3))  # tight and snappy  # noqa: E501
-def _snare_tight(_q): return DrumKit(snare, dict(tone_hz=190, tone_decay_ms=90, noise_decay_ms=130, noise_hp=1500))  # crisp, balanced tone and rattle  # noqa: E501
-def _snare_lofi(_q): return DrumKit(snare, dict(tone_hz=170, tone_decay_ms=110, noise_decay_ms=220, noise_hp=800))  # dusty, loose and low  # noqa: E501
-def _snare_dnb(_q): return DrumKit(snare, dict(tone_hz=220, tone_decay_ms=70, noise_decay_ms=150, noise_hp=2000))  # sharp crack  # noqa: E501
-def _clap(_q): return DrumKit(clap, dict(spread_ms=9, decay_ms=180))  # four-burst hand clap
-def _hat_closed(_q): return DrumKit(hat, dict(open_=False, decay_ms=45, metallic=True))  # bright metallic tick
-def _hat_open(_q): return DrumKit(hat, dict(open_=True, decay_ms=320, metallic=True))  # bright metallic sizzle that rings
+def _kick_house(_quality: Quality) -> Instrument:
+    """Punchy kick, 50-60 Hz body, short click."""
+    return _drum("kick_house", kick, pitch_start=150, pitch_end=52, sweep_ms=35, decay_ms=320, click=0.25)
+
+
+def _kick_lofi(_quality: Quality) -> Instrument:
+    """Soft, rounded kick."""
+    return _drum("kick_lofi", kick, pitch_start=110, pitch_end=48, sweep_ms=60, decay_ms=380, click=0.04)
+
+
+def _kick_808(_quality: Quality) -> Instrument:
+    """Long sub boom."""
+    return _drum("kick_808", kick, pitch_start=90, pitch_end=42, sweep_ms=80, decay_ms=900, click=0.08)
+
+
+def _kick_dnb(_quality: Quality) -> Instrument:
+    """Tight, snappy kick."""
+    return _drum("kick_dnb", kick, pitch_start=200, pitch_end=60, sweep_ms=20, decay_ms=180, click=0.3)
+
+
+def _snare_tight(_quality: Quality) -> Instrument:
+    """Crisp snare, balanced tone and rattle."""
+    return _drum("snare_tight", snare, tone_hz=190, tone_decay_ms=90, noise_decay_ms=130, noise_hp=1500)
+
+
+def _snare_lofi(_quality: Quality) -> Instrument:
+    """Dusty, loose, low snare."""
+    return _drum("snare_lofi", snare, tone_hz=170, tone_decay_ms=110, noise_decay_ms=220, noise_hp=800)
+
+
+def _snare_dnb(_quality: Quality) -> Instrument:
+    """Sharp cracking snare."""
+    return _drum("snare_dnb", snare, tone_hz=220, tone_decay_ms=70, noise_decay_ms=150, noise_hp=2000)
+
+
+def _clap(_quality: Quality) -> Instrument:
+    """Four-burst hand clap."""
+    return _drum("clap", clap, spread_ms=9, decay_ms=180)
+
+
+def _hat_closed(_quality: Quality) -> Instrument:
+    """Bright metallic tick."""
+    return _drum("hat_closed", hat, open_=False, decay_ms=45, metallic=True)
+
+
+def _hat_open(_quality: Quality) -> Instrument:
+    """Bright metallic sizzle that rings."""
+    return _drum("hat_open", hat, open_=True, decay_ms=320, metallic=True)
 
 
 # --- textures: sound for each note's duration, pitch ignored ---
-def _vinyl_crackle(_q): return Texture("vinyl_crackle")  # sparse pops over a soft hiss
-def _tape_hiss(_q): return Texture("tape_hiss")  # soft hiss with a slow wobble
-def _riser(_q): return Texture("riser")  # noise sweeping up ~200 Hz -> 8 kHz, building tension
+def _vinyl_crackle(_quality: Quality) -> Instrument:
+    """Sparse pops over a soft hiss."""
+    return Texture("vinyl_crackle")
+
+
+def _tape_hiss(_quality: Quality) -> Instrument:
+    """Soft hiss with a slow wobble."""
+    return Texture("tape_hiss")
+
+
+def _riser(_quality: Quality) -> Instrument:
+    """Noise sweeping up from ~200 Hz to ~8 kHz, building tension."""
+    return Texture("riser")
 
 
 PRESETS: dict[str, Callable[[Quality], Instrument]] = {

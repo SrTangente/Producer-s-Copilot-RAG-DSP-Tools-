@@ -7,7 +7,7 @@ from app.dsp import SR
 from app.dsp.drums import DrumKit, bass808, clap, hat, kick, snare
 from app.dsp.presets import PRESET_META, PRESET_NAMES, PRESETS, PresetMeta
 from app.render.quality import QUALITY
-from tests.dsp.helpers import centroid, peak_hz, rms
+from tests.dsp.helpers import band_db, centroid, peak_hz, rms
 
 RNG = np.random.default_rng
 
@@ -19,7 +19,9 @@ def test_kick_pitch_drops_and_decays():
 
 
 def test_hat_is_bright():
-    assert centroid(hat(1.0, RNG(0), open_=False, decay_ms=40, metallic=True)) > 6000
+    y = hat(1.0, RNG(0), open_=False, decay_ms=40, metallic=True)
+    assert 8000 < centroid(y) < 11500  # bright but not fizzy
+    assert band_db(y, 16000, 20000) < band_db(y, 7000, 11000) - 8
 
 
 def test_open_hat_rings_longer_than_closed():
@@ -40,7 +42,10 @@ def test_clap_has_several_bursts():
     env = np.abs(c[: int(0.05 * SR)])
     block = int(0.002 * SR)
     levels = env[: env.size // block * block].reshape(-1, block).max(axis=1)
-    peaks = [i for i in range(1, levels.size - 1) if levels[i] > levels[i - 1] and levels[i] >= levels[i + 1] and levels[i] > 0.3 * levels.max()]
+    peaks = [
+        i for i in range(1, levels.size - 1)
+        if levels[i] > levels[i - 1] and levels[i] >= levels[i + 1] and levels[i] > 0.3 * levels.max()
+    ]
     assert len(peaks) >= 3
 
 
@@ -120,7 +125,7 @@ def test_unison_follows_quality():
 
 def test_hats_are_bright_and_kicks_are_low():
     hats = PRESETS["hat_closed"](QUALITY["lite"]).render([Note(0, 0.25, 42, 0.9)], 120, 4000)
-    assert centroid(hats) > 6000
+    assert 8000 < centroid(hats) < 11500
     k = PRESETS["kick_house"](QUALITY["lite"]).render([Note(0, 0.25, 36, 0.9)], 120, SR)
     assert 40 < peak_hz(k[3000:15000]) < 70
 
@@ -137,3 +142,58 @@ def test_textures_sound_for_the_note_duration_and_ignore_pitch():
 def test_riser_brightens_over_time():
     y = PRESETS["riser"](QUALITY["lite"]).render([Note(0, 8, 60, 0.9)], 120, 5 * SR)
     assert centroid(y[3 * SR : 4 * SR]) > 2 * centroid(y[: SR // 2])
+
+
+def _hits(name: str, count: int = 8):
+    """Render ``count`` hits one beat apart (a 0.5 s slot each, longer than any hit's tail)."""
+    inst = PRESETS[name](QUALITY["lite"])
+    slot = SR // 2  # one beat at 120 bpm
+    y = inst.render([Note(float(i), 0.1, 42, 0.9) for i in range(count)], 120, count * slot)
+    return [y[i * slot : (i + 1) * slot] for i in range(count)]
+
+
+def test_consecutive_noise_hits_are_not_identical():
+    for name in ("hat_closed", "hat_open", "snare_tight", "clap", "kick_house"):
+        hits = _hits(name)
+        assert all(not np.array_equal(a, b) for a, b in zip(hits, hits[1:])), name
+        assert len({h.tobytes() for h in hits}) == 4, name  # four variants, cycled
+
+
+def test_rerendering_is_bit_identical():
+    notes = [Note(i * 0.25, 0.1, 42, 0.8) for i in range(12)]
+    for name in ("hat_closed", "snare_lofi", "clap", "kick_lofi"):
+        a = PRESETS[name](QUALITY["lite"]).render(notes, 120, 2 * SR)
+        b = PRESETS[name](QUALITY["lite"]).render(notes, 120, 2 * SR)
+        assert np.array_equal(a, b), name
+
+
+def test_snare_and_clap_noise_are_uncorrelated():
+    s = _hits("snare_tight", 1)[0]
+    c = _hits("clap", 1)[0]
+    size = min(s.size, c.size, 4000)
+    corr = np.corrcoef(s[:size], c[:size])[0, 1]
+    assert abs(corr) < 0.2
+    h = _hits("hat_closed", 1)[0]
+    assert abs(np.corrcoef(s[:size], h[:size])[0, 1]) < 0.2
+
+
+def test_808_note_duration_is_honoured():
+    inst = PRESETS["bass_808"](QUALITY["lite"])
+    n = 2 * SR
+    short = inst.render([Note(0, 0.25, 33, 1.0)], 120, n)  # 0.125 s gate
+    long = inst.render([Note(0, 4, 33, 1.0)], 120, n)
+    gate = int(0.125 * SR)
+    assert rms(short[gate + 3000 :]) == 0.0  # released and silent after ~30 ms
+    assert rms(long[gate + 3000 : gate + 9000]) > 0.1  # the long note keeps ringing
+    assert np.array_equal(short[:gate], long[:gate])
+
+
+def test_808_is_cut_by_the_next_note():
+    inst = PRESETS["bass_808"](QUALITY["lite"])
+    two = inst.render([Note(0, 4, 33, 1.0), Note(1, 4, 40, 1.0)], 120, 2 * SR)  # second at 0.5 s
+    first_only = inst.render([Note(0, 4, 33, 1.0)], 120, 2 * SR)
+    cut = int(0.5 * SR)
+    assert np.array_equal(two[: cut - 1], first_only[: cut - 1])
+    second_only = inst.render([Note(1, 4, 40, 1.0)], 120, 2 * SR)
+    tail = two[cut + 3000 :] - second_only[cut + 3000 :]
+    assert rms(tail) < 1e-6

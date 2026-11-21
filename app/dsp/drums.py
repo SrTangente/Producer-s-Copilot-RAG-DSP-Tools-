@@ -89,8 +89,13 @@ def clap(vel: float, rng: np.random.Generator, spread_ms: float, decay_ms: float
 
 
 def hat(vel: float, rng: np.random.Generator, open_: bool, decay_ms: float, metallic: bool) -> np.ndarray:
-    """Bright hi-hat. ``metallic``: six 808-ratio squares high-passed; otherwise white noise.
-    ``open_`` adds a quick initial drop then a long shimmering ring over ``decay_ms``."""
+    """Bright hi-hat. ``metallic``: six squares high-passed (otherwise white noise), plus a
+    little 3-6 kHz noise for body, all low-passed at 15 kHz so it is bright but not fizzy.
+    ``open_`` adds a quick initial drop then a long shimmering ring over ``decay_ms``.
+
+    The squares run at twice the 808 hi-hat frequencies (410-1600 Hz instead of 205-800 Hz)
+    so their harmonics fill the band above the 7 kHz high-pass with the 808 ratios intact.
+    """
     size = _size(decay_ms)
     t = _time(size)
     if metallic:
@@ -98,6 +103,8 @@ def hat(vel: float, rng: np.random.Generator, open_: bool, decay_ms: float, meta
         body = svf(body, 7000.0, 0.7, "hp") + 0.3 * svf(noise(size, rng), 8000.0, 0.7, "hp")
     else:
         body = svf(noise(size, rng), 7000.0, 0.7, "hp")
+    body = body + 0.35 * svf(noise(size, rng), 4500.0, 0.8, "bp")
+    body = svf(body, 15000.0, 0.7, "lp")
     env = _exp_env(t, decay_ms)
     if open_:
         env = 0.45 * np.exp(-t / 0.02) + 0.55 * env
@@ -122,26 +129,39 @@ def bass808(vel: float, rng: np.random.Generator, freq: float, decay_ms: float, 
 class DrumKit:
     """One drum piece as an Instrument.
 
-    ``piece_fn(vel, rng, **params)`` is rendered once (unit velocity, fixed seed)
-    and the result is reused for every note, scaled by its velocity, so a
-    track with hundreds of hits costs one synthesis. With ``pitched=True`` the
-    note pitch sets the piece's ``freq`` parameter (the 808); one hit is cached
-    per pitch. Other pieces ignore pitch and duration. The ``gain`` automation
-    is read at each hit's onset; ``cutoff`` is ignored.
+    ``piece_fn(vel, rng, **params)`` is rendered once per variant (unit velocity)
+    and cached, so a track with hundreds of hits costs ``variants`` syntheses. Noise
+    pieces use several variants (seeded ``[seed, piece key, variant]``) that the notes
+    cycle through in order, so repeated hits are not bit-identical (no machine-gun
+    effect) while rendering stays deterministic. Give each preset its own ``seed`` so
+    different pieces do not share noise. Velocity scales linearly.
+
+    With ``pitched=True`` the note pitch sets the piece's ``freq`` parameter (the 808);
+    one hit is cached per pitch, and each note is released over 30 ms at its end or at
+    the next note's start, whichever comes first (so staccato lines do not smear while
+    long notes keep the long decay). Other pieces ignore pitch and duration. The
+    ``gain`` automation is read at each hit's onset; ``cutoff`` is ignored.
     """
 
-    def __init__(self, piece_fn: Callable[..., np.ndarray], params: dict, pitched: bool = False, seed: int = 1):
+    release_s = 0.03
+
+    def __init__(self, piece_fn: Callable[..., np.ndarray], params: dict, pitched: bool = False,
+                 seed: int = 1, variants: int = 1):
+        if variants < 1:
+            raise ValueError("variants must be >= 1")
         self.piece_fn = piece_fn
         self.params = dict(params)
         self.pitched = pitched
         self.seed = seed
-        self._cache: dict[int, np.ndarray] = {}
+        self.variants = variants
+        self._cache: dict[tuple[int, int], np.ndarray] = {}
 
-    def _hit(self, pitch: int) -> np.ndarray:
-        key = pitch if self.pitched else -1
+    def _hit(self, pitch: int, variant: int) -> np.ndarray:
+        key = (pitch if self.pitched else -1, variant)
         if key not in self._cache:
             params = dict(self.params, freq=midi_to_hz(pitch)) if self.pitched else self.params
-            self._cache[key] = self.piece_fn(1.0, np.random.default_rng([self.seed, key + 1]), **params)
+            rng = np.random.default_rng([self.seed, key[0] + 1, variant])
+            self._cache[key] = self.piece_fn(1.0, rng, **params)
         return self._cache[key]
 
     def render(
@@ -150,16 +170,26 @@ class DrumKit:
         """Render ``notes`` into exactly ``n`` float32 samples; hits are cut at ``n``."""
         out = np.zeros(n, np.float32)
         gain_c = _curve(automation, "gain", n)
-        for note in notes:
-            start, _ = _span(note, bpm)
+        starts = np.sort([_span(note, bpm)[0] for note in notes])
+        for index, note in enumerate(notes):
+            start, gate = _span(note, bpm)
             if start >= n:
                 continue
-            hit = self._hit(note.pitch)
+            hit = self._hit(note.pitch, index % self.variants)
             length = min(hit.size, n - start)
             amp = np.float32(note.vel)
             if gain_c is not None:
                 amp *= np.float32(_gain_linear(gain_c[start : start + 1])[0])
-            out[start : start + length] += hit[:length] * amp
+            piece = hit[:length] * amp
+            if self.pitched:
+                later = starts[starts > start]
+                stop = start + gate if later.size == 0 else min(start + gate, int(later[0]))
+                rel = int(self.release_s * SR)
+                if stop - start + rel < length:
+                    piece = piece[: stop - start + rel]
+                    _fade_out(piece, rel)
+                    length = piece.size
+            out[start : start + length] += piece
         return out
 
 
