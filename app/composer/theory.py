@@ -13,7 +13,7 @@ _MAJOR_STEPS = [0, 2, 4, 5, 7, 9, 11]
 _MINOR_STEPS = [0, 2, 3, 5, 7, 8, 10]
 _LETTERS = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
 _KEY_RE = re.compile(r"^([a-g])([#b]?)\s*(major|minor|maj|min|m)?$")
-_ROMAN_RE = re.compile(r"^([b#]?)(VII|VI|IV|V|III|II|I|vii|vi|iv|v|iii|ii|i)(.*)$")
+_ROMAN_RE = re.compile(r"^(VII|VI|IV|V|III|II|I|vii|vi|iv|v|iii|ii|i)(.*)$")
 _DEGREES = {"i": 0, "ii": 1, "iii": 2, "iv": 3, "v": 4, "vi": 5, "vii": 6}
 
 
@@ -26,7 +26,10 @@ class Key:
 
     @classmethod
     def parse(cls, text: str) -> "Key":
-        """Parse "A minor", "Am", "F# major", "Bb minor" or "C" (major)."""
+        """Parse "A minor", "Am", "F# major", "Bb minor" or "C" (major).
+
+        Case-insensitive, so "CM" reads as C minor (the "m" is not case-sensitive).
+        """
         match = _KEY_RE.match(text.strip().lower())
         if not match:
             raise ValueError(f"invalid key: {text!r}")
@@ -60,15 +63,13 @@ def chord(roman: str, key: Key) -> list[int]:
     match = _ROMAN_RE.match(roman)
     if not match:
         raise ValueError(f"invalid roman numeral: {roman!r}")
-    accidental, numeral, suffix = match.groups()
-    if numeral not in (numeral.upper(), numeral.lower()):
-        raise ValueError(f"invalid roman numeral: {roman!r}")
+    numeral, suffix = match.groups()
     if suffix not in ("", "7", "maj7", "9", "sus2", "sus4", "°", "dim"):
         raise ValueError(f"invalid chord suffix: {roman!r}")
 
     scale = key.scale()
     degree = _DEGREES[numeral.lower()]
-    root = scale[degree] + {"b": -1, "#": 1, "": 0}[accidental]
+    root = scale[degree]
     diminished = suffix in ("°", "dim")
     third = 3 if numeral.islower() else 4
     fifth = 6 if diminished else 7

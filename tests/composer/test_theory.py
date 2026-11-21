@@ -23,6 +23,7 @@ def test_parse_keys():
     assert Key.parse("Bb minor") == Key(10, "minor")
     assert Key.parse("a MINOR") == Key(9, "minor")
     assert Key.parse("C#m") == Key(1, "minor")
+    assert Key.parse("CM") == Key(0, "minor")
 
 
 @pytest.mark.parametrize("bad", ["", "H major", "A lydian", "Am7", "xyz"])
@@ -55,7 +56,7 @@ def test_major_extensions():
     assert chord("IV7", Key(0, "major")) == [5, 9, 0, 4]
 
 
-@pytest.mark.parametrize("bad", ["", "VIII", "Iv", "i13", "xyz", "Imaj"])
+@pytest.mark.parametrize("bad", ["", "VIII", "Iv", "i13", "xyz", "Imaj", "bVII", "#IV"])
 def test_chord_rejects(bad):
     with pytest.raises(ValueError):
         chord(bad, Key(0, "major"))
@@ -83,3 +84,8 @@ def test_snap():
     assert snap_to_scale(61, Key(0, "major")) == 60
     assert snap_to_scale(64, Key(0, "major")) == 64
     assert snap_to_scale(66, Key(0, "major")) == 65
+
+
+def test_voice_no_fit():
+    with pytest.raises(ValueError, match="no voicing"):
+        voice([], 48, 72)
