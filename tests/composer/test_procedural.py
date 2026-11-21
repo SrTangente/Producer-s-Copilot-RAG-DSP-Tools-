@@ -46,6 +46,20 @@ def _ending_start(score):
     return score.total_beats - score.sections[-1].bars * BEATS_PER_BAR
 
 
+def _check_melody_ending(score, track):
+    """A melody silent before the ending stays silent; one that plays on holds the tonic's
+    root or third. Returns the melody's notes in the ending."""
+    ending = score.sections[-1]
+    notes = [n for n in track.notes if n.start >= _ending_start(score)]
+    if track.spec.id not in ending.tracks:
+        assert notes == []
+    else:
+        assert notes
+        root_and_third = chord(ending.chords[0], score.key)[:2]
+        assert all(n.pitch % 12 in root_and_third for n in notes)
+    return notes
+
+
 class FakeKB:
     def __init__(self):
         self.queries = []
@@ -234,13 +248,11 @@ def test_seed_sweep(genre):
         for track in score.tracks:
             if track.spec.role in DRUMS:
                 assert all(n.start == end_start for n in track.notes if n.start >= end_start)
-        tonic = chord(ending.chords[0], score.key)
         assert set(ending.tracks) <= set(outro.tracks) | {
             t.spec.id for t in score.tracks if t.spec.role in ("kick", "hat_open")}
         for track in score.tracks:
-            if track.spec.role in ("lead", "pluck") and track.spec.id in ending.tracks:
-                assert track.notes[-1].start >= end_start
-                assert track.notes[-1].pitch % 12 in tonic
+            if track.spec.role in ("lead", "pluck"):
+                _check_melody_ending(score, track)  # may well rest: leads often sit out outros
 
 
 def test_lofi_swings_offbeat_eighths():
@@ -315,3 +327,26 @@ def test_ending_fades_from_where_the_song_left_off():
     starts = {a.start for a in _automations(no_outro, plan.tracks, GENRES["lofi"], 0.5)
               if a.section == "ending"}
     assert starts == {1.0}  # nothing faded before it: start from full level
+
+
+def test_a_lead_playing_into_the_ending_holds_the_tonic():
+    for genre in ("house", "synthwave", "lofi", "dnb"):
+        brief = merge_parts([BriefPart({"genre": genre}, "text")], 90, 3)
+        plan = plan_procedural(brief)
+        outro = plan.sections[-2]
+        assert outro.name == "outro" and "lead" not in outro.tracks
+        outro.tracks.append("lead")  # as a plan from Claude might
+        score = expand_plan(plan, brief)
+        assert "lead" in score.sections[-1].tracks
+        held = _check_melody_ending(score, _track(score, "lead"))
+        assert len(held) == 1 and held[0].dur == score.sections[-1].bars * BEATS_PER_BAR
+
+
+def test_a_lead_resting_in_the_outro_stays_silent_in_the_ending():
+    for genre in ("house", "synthwave", "lofi", "dnb", "trap"):
+        _, _, score = _song(genre, seed=3)
+        melody = next(t for t in score.tracks if t.spec.role in ("lead", "pluck"))
+        assert melody.spec.id not in score.sections[-2].tracks  # resting in the outro
+        assert melody.spec.id not in score.sections[-1].tracks
+        assert _check_melody_ending(score, melody) == []
+        assert melody.notes  # it did play earlier
