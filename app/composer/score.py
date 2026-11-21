@@ -6,7 +6,7 @@ from typing import Any, Literal
 from app.composer.brief import SongBrief
 from app.composer.genres import GENRES, TrackSpec
 from app.composer.theory import NOTE_NAMES, Key, chord, snap_to_scale, split_roman
-from app.dsp.presets import PRESET_NAMES
+from app.dsp.preset_names import PRESET_NAMES
 
 BEATS_PER_BAR = 4
 AUTOMATION_PARAMS = ("cutoff", "gain", "reverb_send")

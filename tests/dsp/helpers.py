@@ -56,3 +56,8 @@ def has_peak_near(x: np.ndarray, hz: float, tol_hz: float = 10.0, min_db: float 
     if not near.any() or not around.any():
         return False
     return bool(mag[near].max() >= np.median(mag[around]) * 10.0 ** (min_db / 20.0))
+
+
+def rms(x: np.ndarray) -> float:
+    """Root-mean-square level."""
+    return float(np.sqrt(np.mean(np.square(x, dtype=np.float64))))
