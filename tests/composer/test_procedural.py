@@ -1,4 +1,6 @@
+import random
 from dataclasses import replace
+from statistics import mean
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +9,9 @@ from app.composer.brief import BriefPart, merge_parts
 from app.composer.genres import GENRES
 from app.composer.procedural import expand_plan, plan_procedural
 from app.composer.score import BEATS_PER_BAR, validate_plan, validate_score
-from app.composer.theory import chord
+
+DRUMS = ("kick", "snare", "clap", "hat_closed", "hat_open")
+from app.composer.theory import chord, split_roman
 
 
 def _chord_at(score, beat):
@@ -30,6 +34,16 @@ def lead_strong_beat_chord_ratio(score):
 
 def _track(score, role):
     return next(t for t in score.tracks if t.spec.role == role)
+
+
+def _song(genre, seconds=90, seed=3, **fields):
+    brief = merge_parts([BriefPart({"genre": genre, **fields}, "text")], seconds, seed)
+    plan = plan_procedural(brief)
+    return brief, plan, expand_plan(plan, brief)
+
+
+def _ending_start(score):
+    return score.total_beats - score.sections[-1].bars * BEATS_PER_BAR
 
 
 class FakeKB:
@@ -85,7 +99,8 @@ def test_sections_contrast(genre):
     plan = plan_procedural(merge_parts([BriefPart({"genre": genre}, "text")], 90, seed=2))
     peak = max(plan.sections, key=lambda s: s.energy)
     assert set(peak.tracks) == {t.id for t in plan.tracks}  # the drop/chorus has everything
-    for low in (plan.sections[0], plan.sections[-1]):  # intro and outro
+    assert plan.sections[-1].name == "ending"
+    for low in (plan.sections[0], plan.sections[-2]):  # intro and outro
         assert low.energy < peak.energy
         assert len(low.tracks) < len(peak.tracks)
 
@@ -125,7 +140,9 @@ def test_bass_plays_chord_roots_on_the_genre_pattern():
     brief = merge_parts([BriefPart({"genre": "house"}, "text")], 90, seed=3)
     score = expand_plan(plan_procedural(brief), brief)
     steps = set(GENRES["house"].bass_pattern)
-    for note in _track(score, "bass").notes:
+    body = [n for n in _track(score, "bass").notes if n.start < _ending_start(score)]
+    assert body
+    for note in body:
         assert round(note.start % 4 * 4) in steps
         assert note.pitch % 12 == chord(_chord_at(score, note.start), score.key)[0]
         assert note.chord_tone
@@ -184,3 +201,74 @@ def test_retrograde_in_contrast_sections():
         start += sec.bars * 4
     else:
         pytest.fail("no chorus")
+
+
+@pytest.mark.parametrize("genre", [g for g in GENRES if g != "ambient"])
+def test_every_genre_but_ambient_has_a_melody_without_a_motif(genre):
+    for seed in range(5):
+        _, _, score = _song(genre, seed=seed)
+        melodic = [t for t in score.tracks if t.spec.role in ("lead", "pluck")]
+        assert any(t.notes for t in melodic)
+
+
+@pytest.mark.parametrize("genre", list(GENRES))
+def test_seed_sweep(genre):
+    durations = random.Random(genre)
+    for seed in range(10):
+        brief, plan, score = _song(genre, durations.randint(60, 180), seed)
+        assert validate_plan(plan, brief)[1] == []
+        assert validate_score(score)[1] == []
+        bar_s = BEATS_PER_BAR * 60 / score.bpm
+        assert abs(score.total_beats * 60 / score.bpm - brief.duration_s) <= bar_s
+
+        # the song closes on the tonic, the intro and outro bodies sit on the 4-bar grid
+        ending, outro, intro = score.sections[-1], score.sections[-2], score.sections[0]
+        assert ending.name == "ending" and 1 <= ending.bars <= 4
+        assert split_roman(_chord_at(score, score.total_beats - 1))[0] in ("i", "I")
+        assert intro.bars % 4 == 0 and outro.bars % 4 == 0
+        if genre in ("house", "dnb"):  # every form of theirs opens with 8+ bars
+            assert intro.bars % 8 == 0
+
+        # the ending: one downbeat hit, then only sustain; the melody lands on the tonic
+        end_start = _ending_start(score)
+        for track in score.tracks:
+            if track.spec.role in DRUMS:
+                assert all(n.start == end_start for n in track.notes if n.start >= end_start)
+        tonic = chord(ending.chords[0], score.key)
+        for track in score.tracks:
+            if track.spec.role in ("lead", "pluck") and track.notes:
+                assert track.notes[-1].start >= end_start
+                assert track.notes[-1].pitch % 12 in tonic
+
+
+def test_lofi_swings_offbeat_eighths():
+    _, _, score = _song("lofi")
+    hats = _track(score, "hat_closed").notes
+    offsets = {round(n.start % 1, 4) for n in hats}
+    assert round(0.5 + GENRES["lofi"].swing / 6, 4) in offsets  # the "and" lands late
+    assert 0.5 not in offsets
+    keys = {round(n.start % 4, 2) for n in _track(score, "keys").notes}
+    assert round(2.5 + GENRES["lofi"].swing / 6, 2) in keys  # comping swings too
+
+
+def test_energy_raises_drum_velocity_and_density():
+    def drums(energy):
+        _, _, score = _song("house", seed=9, energy=energy)
+        notes = [n for t in score.tracks if t.spec.role in DRUMS for n in t.notes]
+        return mean(n.vel for n in notes), len(notes) / score.total_beats
+
+    (calm_vel, calm_density), (loud_vel, loud_density) = drums(0.1), drums(0.9)
+    assert loud_vel > calm_vel
+    assert loud_density > calm_density
+
+
+def test_melody_never_trills():
+    for genre in ("house", "trap", "dnb", "synthwave", "lofi"):
+        for seed in range(12):
+            _, _, score = _song(genre, seed=seed)
+            for track in score.tracks:
+                if track.spec.role not in ("lead", "pluck"):
+                    continue
+                p = [n.pitch for n in track.notes]
+                assert not any(p[i] == p[i + 2] and p[i + 1] == p[i + 3] != p[i]
+                               for i in range(len(p) - 3)), (genre, seed)

@@ -28,7 +28,8 @@ class Genre:
     drum_patterns: dict[str, dict[str, list[int]]]  # section -> role -> 16th steps
     bass_pattern: list[int]  # 16th steps in a bar where the bass plays
     mode_bias: str
-    swing: float = 0.0
+    swing: float = 0.0  # 1.0 delays swung notes by a full triplet feel
+    swing_unit: int = 16  # 16: swing odd 16ths; 8: also swing the off-beat 8ths
     lufs_target: float = -14.0
     true_peak_ceiling: float = -1.0
     moods: list[str] = field(default_factory=list)
@@ -54,6 +55,7 @@ def _sparse(beat: dict[str, list[int]], keep: tuple[str, ...]) -> dict[str, list
 GENRES: dict[str, Genre] = {
     "lofi": Genre(
         id="lofi", name="Lo-fi", bpm_range=(70, 90), mode_bias="minor", swing=0.58,
+        swing_unit=8,
         progressions=[["VImaj7", "VII7", "i7", "i7"], ["i7", "iv7", "VII7", "IIImaj7"],
                       ["i7", "VImaj7", "iv7", "VII7"], ["i7", "VI", "III", "VII"]],
         alt_progressions=[["ii7", "V7", "Imaj7", "vi7"], ["Imaj7", "vi7", "ii7", "V7"],
@@ -70,7 +72,7 @@ GENRES: dict[str, Genre] = {
                        "outro": _sparse(_LOFI_BEAT, ("kick", "hat_closed"))},
         bass_pattern=[0, 7, 10], moods=["mellow", "nostalgic", "cozy", "rainy"]),
     "house": Genre(
-        id="house", name="House", bpm_range=(120, 126), mode_bias="minor", swing=0.1,
+        id="house", name="House", bpm_range=(120, 126), mode_bias="minor", swing=0.3,
         progressions=[["i", "VI", "III", "VII"], ["i7", "iv7", "i7", "v"],
                       ["VI", "VII", "i", "i"], ["i", "III", "VII", "iv"]],
         alt_progressions=[["I", "V", "vi", "IV"], ["vi", "IV", "I", "V"], ["I", "iii", "IV", "V"]],
