@@ -7,11 +7,11 @@ import pytest
 
 from app.composer.brief import BriefPart, merge_parts
 from app.composer.genres import GENRES
-from app.composer.procedural import expand_plan, plan_procedural
+from app.composer.procedural import _automations, expand_plan, plan_procedural, target_bars
 from app.composer.score import BEATS_PER_BAR, validate_plan, validate_score
+from app.composer.theory import chord, split_roman
 
 DRUMS = ("kick", "snare", "clap", "hat_closed", "hat_open")
-from app.composer.theory import chord, split_roman
 
 
 def _chord_at(score, beat):
@@ -235,8 +235,10 @@ def test_seed_sweep(genre):
             if track.spec.role in DRUMS:
                 assert all(n.start == end_start for n in track.notes if n.start >= end_start)
         tonic = chord(ending.chords[0], score.key)
+        assert set(ending.tracks) <= set(outro.tracks) | {
+            t.spec.id for t in score.tracks if t.spec.role in ("kick", "hat_open")}
         for track in score.tracks:
-            if track.spec.role in ("lead", "pluck") and track.notes:
+            if track.spec.role in ("lead", "pluck") and track.spec.id in ending.tracks:
                 assert track.notes[-1].start >= end_start
                 assert track.notes[-1].pitch % 12 in tonic
 
@@ -272,3 +274,44 @@ def test_melody_never_trills():
                 p = [n.pitch for n in track.notes]
                 assert not any(p[i] == p[i + 2] and p[i + 1] == p[i + 3] != p[i]
                                for i in range(len(p) - 3)), (genre, seed)
+
+
+@pytest.mark.parametrize("genre", list(GENRES))
+def test_every_tempo_and_edge_duration_stays_on_the_grid(genre):
+    lo, hi = GENRES[genre].bpm_range
+    for bpm in range(lo, hi + 1):
+        for seconds in [*range(60, 71), 90, 120, 150, *range(175, 181)]:
+            for seed in (0, 1):
+                brief = merge_parts([BriefPart({"genre": genre, "bpm": bpm}, "text")],
+                                    seconds, seed)
+                sections = plan_procedural(brief).sections
+                label = (bpm, seconds, seed, [(s.name, s.bars) for s in sections])
+                assert sum(s.bars for s in sections) == target_bars(seconds, bpm), label
+                assert sections[-1].name == "ending", label
+                assert all(s.bars % 4 == 0 for s in sections[:-1]), label
+                assert split_roman(sections[-1].chords[-1])[0] in ("i", "I"), label
+
+
+def test_lead_notes_never_overlap():
+    for genre in ("lofi", "house", "synthwave"):
+        for seed in range(10):
+            _, _, score = _song(genre, seed=seed)
+            notes = sorted(_track(score, "lead").notes, key=lambda n: n.start)
+            for a, b in zip(notes, notes[1:]):
+                assert a.start + a.dur <= b.start + 1e-6, (genre, seed, a, b)
+
+
+def test_ending_fades_from_where_the_song_left_off():
+    brief = merge_parts([BriefPart({"genre": "lofi"}, "text")], 90, 3)  # a fade-out genre
+    plan = plan_procedural(brief)
+    ending = {a.track: a for a in plan.automations if a.section == "ending"}
+    outro = {a.track: a.end for a in plan.automations if a.section == "outro" and a.param == "gain"}
+    assert ending and outro
+    for track, auto in ending.items():
+        assert (auto.param, auto.end) == ("gain", 0.0)
+        assert auto.start == outro.get(track, 0.5)  # picks up the outro's half level
+
+    no_outro = [s for s in plan.sections if s.name != "outro"]
+    starts = {a.start for a in _automations(no_outro, plan.tracks, GENRES["lofi"], 0.5)
+              if a.section == "ending"}
+    assert starts == {1.0}  # nothing faded before it: start from full level

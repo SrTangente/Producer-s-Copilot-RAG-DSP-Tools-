@@ -360,11 +360,14 @@ class Melody:
             pitches = untrill(history + pitches, ctx.key, self.window,
                               set(range(len(history))), strong)[len(history):]
         notes = []
-        for (t, dur, _, _), pitch in zip(placed, pitches):
+        onsets = [t for t, _, _, _ in placed] + [span.beats]
+        for i, ((t, dur, _, _), pitch) in enumerate(zip(placed, pitches)):
             bar, within = divmod(t, BEATS_PER_BAR)
             vel = (0.8 if within == 0 else 0.7) * energy_gain(span)
-            start = span.start + bar * BEATS_PER_BAR + swing_offset(within, ctx.genre)
-            notes.append(Note(round(start, 4), round(dur, 4), pitch, velocity(vel),
+            late = swing_offset(within, ctx.genre) - within
+            length = min(dur, onsets[i + 1] - t) - late  # legato, and a late note ends on time
+            notes.append(Note(round(span.start + t + late, 4), round(length, 4), pitch,
+                              velocity(vel),
                               chord_tone=pitch % 12 in chord(span.roman(int(bar)), ctx.key)))
         self.recent = (*self.recent, *pitches)[-3:]
         return notes

@@ -71,9 +71,10 @@ def _settle(sections: list[SectionPlan], target: int, intro_step: int | None) ->
 def fit_sections(sections: list[SectionPlan], target: int,
                  eight_bar_intro: bool = False) -> list[SectionPlan]:
     """Fit a form to `target` bars: keep it if resizing by 0.5-1.6x is enough, otherwise
-    repeat the central sections or drop sections after the peak; then resize every section
-    to a multiple of 4 bars (the intro to a multiple of 8 with `eight_bar_intro`).
-    Returns copies."""
+    repeat the central sections or drop sections after the peak; when even that can't fit
+    on the grid, keep the intro and the peak alone (with the outro if it fits, the ending
+    closes the song otherwise). Then resize every section to a multiple of 4 bars (the intro
+    to a multiple of 8 with `eight_bar_intro`). Returns copies."""
     if not sections or _bars(sections) == target:
         return [replace(s) for s in sections]
     if len(sections) >= 3:
@@ -85,18 +86,20 @@ def fit_sections(sections: list[SectionPlan], target: int,
     candidates = [core[:n] for n in range(len(core), peak, -1)
                   if n == len(core) or core[n - 1].energy >= core[0].energy]
     candidates += [core + core[-2:] * k for k in range(1, 4)]
+    shapes = [(c, tail) for c in candidates] + [([core[peak]], tail), ([core[peak]], [])]
 
     intro_step = (8 if eight_bar_intro else 4) if head else None
 
-    def cost(candidate: list[SectionPlan]) -> tuple[bool, bool, int, int]:
-        total = _bars(head + candidate + tail)
-        shortest = 4 * len(candidate + tail) + (intro_step or 0)  # every section on the grid
+    def cost(shape: tuple[list[SectionPlan], list[SectionPlan]]) -> tuple[bool, bool, int, int]:
+        middle, end = shape
+        total = _bars(head + middle + end)
+        shortest = 4 * len(middle + end) + (intro_step or 0)  # every section on the grid
         resizable = _MIN_SCALE <= target / total <= _MAX_SCALE
-        return (shortest > target, not resizable, abs(len(candidate) - len(core)),
-                abs(total - target))
+        dropped = abs(len(middle) - len(core)) + len(tail) - len(end)
+        return shortest > target, not resizable, dropped, abs(total - target)
 
-    best = min(candidates, key=cost)  # the least-changed form that resizes gracefully
-    fitted = [replace(s) for s in head + best + tail]
+    middle, end = min(shapes, key=cost)  # the least-changed form that resizes gracefully
+    fitted = [replace(s) for s in head + middle + end]
     factor = target / _bars(fitted)
     for i, sec in enumerate(fitted):
         step = intro_step if i == 0 and intro_step else 4
@@ -124,8 +127,10 @@ def arrange(sections: list[SectionPlan], tracks: list[TrackSpec], genre: Genre, 
     tail = (target % 4 or 4) if target > 8 else 0
     eight = genre.id in _EIGHT_BAR_GRID and len(body) >= 3 and body[0].bars >= 8
     body = fit_sections(body, target - tail, eight)
-    if tail:
-        playing = [t.id for t in tracks if t.role in _ENDING_ROLES]
+    if tail:  # the parts still playing hold the chord; drums give a last downbeat hit
+        last = set(body[-1].tracks)
+        playing = [t.id for t in tracks if t.role in ("kick", "hat_open")
+                   or (t.role in _ENDING_ROLES and t.id in last)]
         body.append(SectionPlan(ENDING, tail, body[-1].energy, [_tonic(body, key)], playing))
     return body
 
@@ -193,7 +198,7 @@ def _automations(sections: list[SectionPlan], tracks: list[TrackSpec], genre: Ge
     tonal = ("pad", "keys", "lead", "pluck")
     autos: list[Automation] = []
     seen: set[str] = set()
-    for sec in sections:
+    for index, sec in enumerate(sections):
         if sec.name in seen:
             continue
         seen.add(sec.name)
@@ -213,8 +218,9 @@ def _automations(sections: list[SectionPlan], tracks: list[TrackSpec], genre: Ge
         elif sec.name == "outro":
             autos += [Automation(t, "cutoff", sec.name, round(0.5 + 0.4 * brightness, 2), 0.2)
                       for t in chords]
-        elif sec.name == ENDING:  # the held tonic dies away
-            level = 0.5 if genre.id in _FADE_OUT_GENRES else 1.0
+        elif sec.name == ENDING:  # the held tonic dies away, from where the outro left it
+            before = sections[index - 1].name if index else ""
+            level = 0.5 if before == "outro" and genre.id in _FADE_OUT_GENRES else 1.0
             autos += [Automation(t, "gain", sec.name, level, 0.0) for t in sec.tracks]
     return autos
 
