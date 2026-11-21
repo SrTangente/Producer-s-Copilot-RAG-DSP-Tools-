@@ -1,12 +1,11 @@
 """SongPlan (what Claude decides), Score (concrete notes) and their validators."""
 
-import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from app.composer.brief import SongBrief
 from app.composer.genres import GENRES, TrackSpec
-from app.composer.theory import NOTE_NAMES, Key, chord, snap_to_scale
+from app.composer.theory import NOTE_NAMES, Key, chord, snap_to_scale, split_roman
 from app.dsp.presets import PRESET_NAMES
 
 BEATS_PER_BAR = 4
@@ -16,7 +15,6 @@ ROLE_RANGES: dict[str, tuple[int, int]] = {
 _UNTONAL_ROLES = ("kick", "snare", "clap", "hat_closed", "hat_open", "fx", "texture")
 _ROLE_GROUPS = (("bass", "pad", "lead", "pluck", "keys"),
                 ("kick", "snare", "clap", "hat_closed", "hat_open"), ("fx", "texture"))
-_SUFFIX_RE = re.compile(r"^(?:VII|VI|IV|V|III|II|I|vii|vi|iv|v|iii|ii|i)(.+)$")
 
 
 @dataclass
@@ -276,7 +274,12 @@ def _section_chord(score: Score, beat: float) -> str | None:
 
 
 def _has_suffix(roman: str | None) -> bool:
-    return bool(roman and _SUFFIX_RE.match(roman))
+    if not roman:
+        return False
+    try:
+        return bool(split_roman(roman)[1])
+    except ValueError:
+        return False
 
 
 def validate_score(score: Score) -> tuple[Score, list[str]]:

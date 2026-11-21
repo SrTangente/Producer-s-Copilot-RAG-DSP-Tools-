@@ -54,16 +54,22 @@ def hz_to_midi(hz: float) -> float:
     return 69 + 12 * math.log2(hz / 440.0)
 
 
+def split_roman(roman: str) -> tuple[str, str]:
+    """Split a roman-numeral chord into (numeral, suffix); raises ValueError if no numeral."""
+    match = _ROMAN_RE.match(roman)
+    if not match:
+        raise ValueError(f"invalid roman numeral: {roman!r}")
+    numeral, suffix = match.groups()
+    return numeral, suffix
+
+
 def chord(roman: str, key: Key) -> list[int]:
     """Pitch classes of a roman-numeral chord, root first, stacked upward.
 
     Numeral case sets triad quality (upper major, lower minor). Suffixes:
     7, maj7, 9, sus2, sus4, ° / dim. Raises ValueError if invalid.
     """
-    match = _ROMAN_RE.match(roman)
-    if not match:
-        raise ValueError(f"invalid roman numeral: {roman!r}")
-    numeral, suffix = match.groups()
+    numeral, suffix = split_roman(roman)
     if suffix not in ("", "7", "maj7", "9", "sus2", "sus4", "°", "dim"):
         raise ValueError(f"invalid chord suffix: {roman!r}")
 

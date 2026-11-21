@@ -1,7 +1,9 @@
+import pytest
+
 from app.composer.genres import TrackSpec
-from app.composer.score import (ROLE_RANGES, SONG_PLAN_SCHEMA, Automation, Reason, SectionPlan,
+from app.composer.score import (ROLE_RANGES, Note, SONG_PLAN_SCHEMA, Automation, Reason, SectionPlan,
                                 SongPlan, validate_plan, validate_score)
-from app.composer.theory import chord
+from app.composer.theory import chord, split_roman
 from app.dsp.presets import PRESET_NAMES
 
 
@@ -119,3 +121,28 @@ def test_score_to_dict_is_json_friendly(score_from_fixture):
     d = score_from_fixture.to_dict()
     assert d["key"] == "A minor"
     json.dumps(d)
+
+
+@pytest.mark.parametrize("roman,expected", [
+    ("VI", ("VI", "")), ("VII", ("VII", "")), ("iv", ("iv", "")), ("ii°", ("ii", "°")),
+    ("Imaj7", ("I", "maj7")), ("isus2", ("i", "sus2"))])
+def test_split_roman(roman, expected):
+    assert split_roman(roman) == expected
+
+
+def _chord_tone_score(score, chords):
+    """Return the lead pitch of a flagged C# (61) in bar 0 of a one-section score."""
+    lead = score.tracks[1]
+    lead.notes = [Note(0.0, 1.0, 61, 0.8, chord_tone=True)]
+    score.sections[0].chords = chords
+    fixed, _ = validate_score(score)
+    return fixed.tracks[1].notes[0].pitch
+
+
+def test_chord_tone_snaps_in_plain_chord(score_from_fixture):
+    assert _chord_tone_score(score_from_fixture, ["VI", "VI"]) != 61
+
+
+@pytest.mark.parametrize("roman", ["V7", "IVmaj7"])
+def test_chord_tone_kept_in_suffixed_chord(score_from_fixture, roman):
+    assert _chord_tone_score(score_from_fixture, [roman, roman]) == 61
