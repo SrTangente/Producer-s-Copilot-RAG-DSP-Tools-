@@ -21,25 +21,18 @@ Shape = Literal["sine", "saw", "square", "triangle"]
 
 @njit(cache=True)
 def _poly_blep(t, dt):
-    """Band-limited step residual for a unit-jump-of-2 discontinuity at phase 0.
+    """Classic two-sample PolyBLEP residual for a jump of 2 at phase 0.
 
-    Four-sample (cubic B-spline) PolyBLEP: the integral of the cubic B-spline
-    kernel minus the ideal step, spanning two samples either side. It rejects
-    aliasing noticeably better than the classic two-sample form at high pitch.
     ``t`` is the phase in [0, 1) and ``dt`` the phase increment per sample.
+    Only the samples adjacent to the discontinuity are touched, so the
+    spectrum of the wave is not low-passed (unlike wider kernels).
     """
-    if t < 2.0 * dt:
-        x = t / dt  # samples after the discontinuity, 0..2
-        if x < 1.0:
-            return 2.0 * (-0.5 + 2.0 * x / 3.0 - x * x * x / 3.0 + x ** 4 / 8.0)
-        y = 2.0 - x
-        return -2.0 * y ** 4 / 24.0
-    if t > 1.0 - 2.0 * dt:
-        x = (1.0 - t) / dt  # samples before the discontinuity, 0..2
-        if x < 1.0:
-            return 2.0 * (0.5 - 2.0 * x / 3.0 + x * x * x / 3.0 - x ** 4 / 8.0)
-        y = 2.0 - x
-        return 2.0 * y ** 4 / 24.0
+    if t < dt:
+        t = t / dt
+        return t + t - t * t - 1.0
+    if t > 1.0 - dt:
+        t = (t - 1.0) / dt
+        return t * t + t + t + 1.0
     return 0.0
 
 
@@ -82,13 +75,18 @@ def osc(shape: Shape, freq: np.ndarray | float, n: int, phase: float = 0.0) -> n
     """Oscillator. ``freq`` may be a per-sample array (phase-continuous).
 
     ``phase`` is in cycles (0..1). Saw and square use PolyBLEP; triangle is the
-    leaky integral of the PolyBLEP square.
+    leaky integral of the PolyBLEP square. ``freq`` is mirrored to |freq| and
+    clamped to 0.45*SR (0.25*SR for triangle).
     """
     if shape not in _SHAPES:
         raise ValueError(f"unknown shape {shape!r}")
     f = np.broadcast_to(np.asarray(freq, np.float64), (n,)) if np.ndim(freq) == 0 else np.asarray(freq, np.float64)
     if f.shape != (n,):
         raise ValueError("freq array must have length n")
+    # Guard: negative frequencies are mirrored; the BLEP windows would overlap
+    # above fs/4 (0.45*SR for sine/saw/square is the practical limit) and the
+    # leaky triangle integrator stays well-behaved up to fs/4.
+    f = np.minimum(np.abs(f), (0.25 if shape == "triangle" else 0.45) * SR)
     f = np.ascontiguousarray(f)
     return _osc_loop(_SHAPES[shape], f, phase, float(SR))
 
@@ -96,6 +94,11 @@ def osc(shape: Shape, freq: np.ndarray | float, n: int, phase: float = 0.0) -> n
 # --------------------------------------------------------------------------
 # Noise
 # --------------------------------------------------------------------------
+
+
+# The Kellet filter's output RMS for unit white input is ~2.974 (mean of 20 seeds
+# x 10 s, spread 0.02); a fixed gain keeps the level identical across chunks.
+_PINK_GAIN = 1.0 / 2.974
 
 
 @njit(cache=True)
@@ -113,15 +116,13 @@ def _pink_filter(w):
 
 
 def noise(n: int, rng: np.random.Generator, color: Literal["white", "pink"] = "white") -> np.ndarray:
-    """Unit-RMS noise. White is Gaussian; pink is Kellet-filtered and renormalised."""
+    """Unit-RMS noise. White is Gaussian; pink is Kellet-filtered with a fixed gain."""
     w = rng.standard_normal(n)
     if color == "white":
         return w.astype(np.float32)
     if color != "pink":
         raise ValueError(f"unknown colour {color!r}")
-    p = _pink_filter(w)
-    rms = float(np.sqrt(np.mean(p.astype(np.float64) ** 2))) or 1.0
-    return (p / rms).astype(np.float32)
+    return _pink_filter(w) * np.float32(_PINK_GAIN)
 
 
 # --------------------------------------------------------------------------
@@ -187,7 +188,7 @@ def _svf_loop(x, cutoff, k, mode, sr):
         elif mode == 1:
             out[i] = v0 - k * v1 - v2
         else:
-            out[i] = v1
+            out[i] = k * v1
     return out
 
 
@@ -198,7 +199,7 @@ def svf(x: np.ndarray, cutoff: np.ndarray | float, q: float, mode: Literal["lp",
     """State-variable filter (Simper/Cytomic TPT) with per-sample cutoff.
 
     ``q`` > 0 (0.707 is Butterworth-like for lp/hp). Cutoff is clamped to
-    [10 Hz, 0.49 * SR]. The bandpass is the raw Cytomic v1 output: gain q at the centre frequency.
+    [10 Hz, 0.49 * SR]. The bandpass is k*v1: unity gain at the centre frequency for any q.
     """
     if mode not in _SVF_MODES:
         raise ValueError(f"unknown mode {mode!r}")
@@ -219,6 +220,10 @@ def biquad(
 
     ``hp`` and ``lp`` ignore ``gain_db``.
     """
+    if not 0.0 < f0 < SR / 2:
+        raise ValueError("f0 must be in (0, SR/2)")
+    if q <= 0:
+        raise ValueError("q must be > 0")
     w0 = 2.0 * np.pi * f0 / SR
     cw, sw = np.cos(w0), np.sin(w0)
     alpha = sw / (2.0 * q)
