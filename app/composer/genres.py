@@ -21,7 +21,8 @@ class Genre:
     id: str
     name: str
     bpm_range: tuple[int, int]
-    progressions: list[list[str]]
+    progressions: list[list[str]]  # valid for mode_bias
+    alt_progressions: list[list[str]]  # idiomatic for the other mode
     forms: list[list[tuple[str, int]]]  # (section name, bars)
     default_tracks: list[TrackSpec]
     drum_patterns: dict[str, dict[str, list[int]]]  # section -> role -> 16th steps
@@ -32,25 +33,31 @@ class Genre:
     true_peak_ceiling: float = -1.0
     moods: list[str] = field(default_factory=list)
 
+    def progressions_for(self, mode: str) -> list[list[str]]:
+        """Progressions that are diatonic in the given mode."""
+        return self.progressions if mode == self.mode_bias else self.alt_progressions
+
 
 _LOFI_BEAT = {"kick": [0, 7, 10], "snare": [4, 12], "hat_closed": [0, 2, 4, 6, 8, 10, 12, 14]}
-_HOUSE_BEAT = {"kick": [0, 4, 8, 12], "clap": [4, 12], "hat_closed": [2, 6, 10, 14],
+_HOUSE_BEAT = {"kick": [0, 4, 8, 12], "clap": [4, 12], "hat_closed": [1, 3, 5, 7, 9, 11, 13, 15],
                "hat_open": [2, 6, 10, 14]}
 _SYNTH_BEAT = {"kick": [0, 6, 8, 14], "snare": [4, 12], "hat_closed": [0, 2, 4, 6, 8, 10, 12, 14]}
 _TRAP_BEAT = {"kick": [0, 7, 10], "snare": [8], "clap": [8],
-              "hat_closed": [0, 2, 4, 6, 8, 10, 12, 13, 14, 15]}
+              "hat_closed": [0, 2, 4, 6, 8, 10, 12, 13, 14, 15], "hat_open": [14]}
 _DNB_BEAT = {"kick": [0, 10], "snare": [4, 12], "hat_closed": [0, 2, 4, 6, 8, 10, 12, 14]}
 
 
 def _sparse(beat: dict[str, list[int]], keep: tuple[str, ...]) -> dict[str, list[int]]:
-    return {role: steps for role, steps in beat.items() if role in keep}
+    return {role: list(steps) for role, steps in beat.items() if role in keep}
 
 
 GENRES: dict[str, Genre] = {
     "lofi": Genre(
         id="lofi", name="Lo-fi", bpm_range=(70, 90), mode_bias="minor", swing=0.58,
-        progressions=[["ii7", "V7", "Imaj7", "vi7"], ["i7", "iv7", "VII7", "IIImaj7"],
-                      ["Imaj7", "vi7", "ii7", "V7"], ["i7", "VI", "III", "VII"]],
+        progressions=[["VImaj7", "VII7", "i7", "i7"], ["i7", "iv7", "VII7", "IIImaj7"],
+                      ["i7", "VImaj7", "iv7", "VII7"], ["i7", "VI", "III", "VII"]],
+        alt_progressions=[["ii7", "V7", "Imaj7", "vi7"], ["Imaj7", "vi7", "ii7", "V7"],
+                          ["Imaj7", "IVmaj7", "iii7", "vi7"]],
         forms=[[("intro", 4), ("a", 8), ("b", 8), ("a", 8), ("outro", 4)],
                [("intro", 4), ("a", 8), ("b", 8), ("a", 8), ("b", 8), ("outro", 4)]],
         default_tracks=[
@@ -66,6 +73,7 @@ GENRES: dict[str, Genre] = {
         id="house", name="House", bpm_range=(120, 126), mode_bias="minor", swing=0.1,
         progressions=[["i", "VI", "III", "VII"], ["i7", "iv7", "i7", "v"],
                       ["VI", "VII", "i", "i"], ["i", "III", "VII", "iv"]],
+        alt_progressions=[["I", "V", "vi", "IV"], ["vi", "IV", "I", "V"], ["I", "iii", "IV", "V"]],
         forms=[[("intro", 16), ("build", 8), ("drop", 16), ("break", 8), ("drop", 16),
                 ("outro", 8)],
                [("intro", 8), ("build", 8), ("drop", 16), ("break", 8), ("drop", 16),
@@ -87,6 +95,7 @@ GENRES: dict[str, Genre] = {
         id="synthwave", name="Synthwave", bpm_range=(85, 110), mode_bias="minor", swing=0.0,
         progressions=[["i", "VI", "III", "VII"], ["i", "VII", "VI", "VII"],
                       ["VI", "VII", "i", "i"], ["i", "iv", "VI", "V"]],
+        alt_progressions=[["I", "V", "vi", "IV"], ["vi", "IV", "I", "V"], ["I", "IV", "V", "IV"]],
         forms=[[("intro", 8), ("verse", 8), ("chorus", 8), ("verse", 8), ("chorus", 8),
                 ("outro", 8)],
                [("intro", 4), ("verse", 8), ("chorus", 8), ("bridge", 4), ("chorus", 8),
@@ -106,6 +115,7 @@ GENRES: dict[str, Genre] = {
         lufs_target=-16.0,
         progressions=[["Imaj7", "IV", "vi7", "Vsus4"], ["I", "iii", "IV", "I"],
                       ["vi", "IV", "I", "V"], ["Imaj7", "IVmaj7", "Imaj7", "Vsus2"]],
+        alt_progressions=[["i", "VI", "III", "VII"], ["i7", "iv7", "VI", "VII"], ["VImaj7", "VII", "i", "i"]],
         forms=[[("intro", 8), ("develop", 16), ("peak", 8), ("outro", 8)],
                [("intro", 8), ("develop", 8), ("peak", 8), ("develop", 8), ("outro", 8)]],
         default_tracks=[
@@ -118,6 +128,7 @@ GENRES: dict[str, Genre] = {
         id="trap", name="Trap", bpm_range=(130, 150), mode_bias="minor", swing=0.0,
         progressions=[["i", "VI", "III", "VII"], ["i", "i", "VI", "v"],
                       ["i", "iv", "i", "VII"], ["VI", "VII", "i", "i"]],
+        alt_progressions=[["vi", "IV", "I", "V"], ["I", "V", "vi", "iii"], ["vi", "V", "IV", "IV"]],
         forms=[[("intro", 8), ("verse", 16), ("hook", 8), ("verse", 16), ("hook", 8),
                 ("outro", 8)],
                [("intro", 4), ("hook", 8), ("verse", 16), ("hook", 8), ("outro", 4)]],
@@ -138,6 +149,7 @@ GENRES: dict[str, Genre] = {
         id="dnb", name="Drum and bass", bpm_range=(170, 176), mode_bias="minor", swing=0.0,
         progressions=[["i", "VI", "III", "VII"], ["i", "i", "VII", "VI"],
                       ["i", "iv", "VI", "VII"], ["VI", "VII", "i", "v"]],
+        alt_progressions=[["vi", "IV", "I", "V"], ["I", "V", "vi", "IV"], ["IV", "V", "vi", "vi"]],
         forms=[[("intro", 16), ("drop", 32), ("break", 16), ("drop", 32), ("outro", 16)],
                [("intro", 8), ("drop", 16), ("break", 8), ("drop", 16), ("outro", 8)]],
         default_tracks=[

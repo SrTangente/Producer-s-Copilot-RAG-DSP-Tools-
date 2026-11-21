@@ -156,3 +156,60 @@ def test_roundtrip_with_motif_through_json():
 def test_invalid_source_rejected():
     with pytest.raises(ValueError):
         BriefPart({}, "psychic")
+
+
+def test_progressions_are_diatonic_in_both_modes():
+    for g in GENRES.values():
+        for mode in ("major", "minor"):
+            progs = g.progressions_for(mode)
+            assert len(progs) >= 2, (g.id, mode)
+            scale = Key(0, mode).scale()
+            for prog in progs:
+                for roman in prog:
+                    pcs = chord(roman, Key(0, mode))
+                    assert pcs[0] in scale, (g.id, mode, roman)
+                    numeral = roman.rstrip("0123456789msuajdi°")  # strip suffix
+                    raised_ok = mode == "minor" and numeral == "V"  # harmonic-minor dominant
+                    for pc in pcs:
+                        assert pc in scale or (raised_ok and pc == 11), (g.id, mode, roman)
+
+
+def test_progressions_for_selects_by_mode_bias():
+    g = GENRES["house"]
+    assert g.progressions_for(g.mode_bias) is g.progressions
+    assert g.progressions_for("major") is g.alt_progressions
+
+
+def test_every_drum_track_is_used_by_a_pattern():
+    for g in GENRES.values():
+        used = {role for p in g.drum_patterns.values() for role, steps in p.items() if steps}
+        for t in g.default_tracks:
+            if t.role in DRUM_ROLES:
+                assert t.id in used, (g.id, t.id)
+
+
+def test_section_patterns_are_not_aliased():
+    g = GENRES["lofi"]
+    assert g.drum_patterns["intro"]["hat_closed"] is not g.drum_patterns["default"]["hat_closed"]
+
+
+def test_house_hats_do_not_collide():
+    p = GENRES["house"].drum_patterns["default"]
+    assert not set(p["hat_closed"]) & set(p["hat_open"])
+
+
+def test_invalid_instruments_and_motif_are_skipped_with_notes():
+    parts = [BriefPart({"instruments": "bass", "motif": [(0, 1)]}, "text"),
+             BriefPart({"instruments": ["pad"], "motif": [[0, 1, 60]]}, "melody")]
+    b = merge_parts(parts, 90, 1)
+    assert b.instruments == ["pad"] and b.provenance["instruments"] == "melody"
+    assert b.motif == [(0.0, 1.0, 60)] and b.provenance["motif"] == "melody"
+    assert any("instruments" in n for n in b.notes) and any("motif" in n for n in b.notes)
+    bad = merge_parts([BriefPart({"motif": [(0, 1, "x")], "instruments": [1]}, "text")], 90, 1)
+    assert bad.motif is None and bad.provenance["motif"] == "default"
+
+
+def test_nan_energy_is_noted():
+    b = merge_parts([BriefPart({"energy": float("nan")}, "text")], 90, 1)
+    assert b.provenance["energy"] == "default" and any("energy" in n for n in b.notes)
+    assert 0 <= b.energy <= 1

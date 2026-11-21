@@ -1,5 +1,6 @@
 """SongBrief: merge inputs (text, melody, reference, image) into one song brief."""
 
+import math
 import random
 from dataclasses import dataclass, field
 from typing import Any
@@ -84,9 +85,35 @@ def _fold_tempo(bpm: float, lo: int, hi: int) -> float | None:
 
 def _clamp01(value: Any) -> float | None:
     try:
-        return min(1.0, max(0.0, float(value)))
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    if math.isnan(number):
+        return None
+    return min(1.0, max(0.0, number))
+
+
+def _as_instruments(value: Any) -> list[str] | None:
+    if isinstance(value, (list, tuple)) and value and all(isinstance(i, str) for i in value):
+        return list(value)
+    return None
+
+
+def _is_number(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _as_motif(value: Any) -> list[tuple[float, float, int]] | None:
+    if not isinstance(value, (list, tuple)) or not value:
+        return None
+    motif = []
+    for note in value:
+        if not (isinstance(note, (list, tuple)) and len(note) == 3
+                and all(_is_number(x) for x in note)):
+            return None
+        motif.append((float(note[0]), float(note[1]), int(note[2])))
+    return motif
 
 
 def _as_key(value: Any) -> Key | None:
@@ -146,10 +173,10 @@ def merge_parts(parts: list[BriefPart], duration_s: int, seed: int) -> SongBrief
     brightness = pick("brightness", _clamp01)
     if brightness is None:
         brightness = round(0.3 + 0.6 * draws[3], 2)
-    instruments = pick("instruments", lambda i: list(i) if i else None)
+    instruments = pick("instruments", _as_instruments)
     if instruments is None:
         instruments = [t.id for t in genre.default_tracks]
-    motif = pick("motif", lambda m: [tuple(n) for n in m] if m else None)
+    motif = pick("motif", _as_motif)
 
     return SongBrief(
         genre=genre_id, bpm=bpm, key=key, mood=mood, energy=energy, brightness=brightness,
