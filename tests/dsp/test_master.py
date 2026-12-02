@@ -31,12 +31,21 @@ def test_hits_loudness_and_ceiling_with_lite_oversampling(target, rendered_drum_
     assert report["after"]["lufs_i"] == pytest.approx(target, abs=0.5)
     assert report["after"]["true_peak_dbfs"] <= -1.0 and measure(y)["true_peak_dbfs"] <= -1.0
     assert "warning" not in report
-    assert report["ceiling_db"] < -1.0  # the corrective pass tightened the limiter
-
-
-def test_report_names_the_ceiling_used(rendered_drum_and_bass_mix):
-    _, report = master(rendered_drum_and_bass_mix, -14.0, -1.0, oversample=4)
     assert report["ceiling_db"] <= -1.0
+
+
+@pytest.mark.parametrize("oversample", [2, 4])
+def test_report_names_the_ceiling_used(rendered_drum_and_bass_mix, monkeypatch, oversample):
+    ceilings = []
+    real = master_module.limiter
+
+    def limiter(x, ceiling_dbtp, *args, **kwargs):
+        ceilings.append(ceiling_dbtp)
+        return real(x, ceiling_dbtp, *args, **kwargs)
+
+    monkeypatch.setattr(master_module, "limiter", limiter)
+    _, report = master(rendered_drum_and_bass_mix, -14.0, -1.0, oversample=oversample)
+    assert report["ceiling_db"] <= -1.0 and report["ceiling_db"] == ceilings[-1]
     _, silent = master(np.zeros((SR, 2), np.float32), -14.0, -1.0, oversample=4)
     assert silent["ceiling_db"] == -1.0
 

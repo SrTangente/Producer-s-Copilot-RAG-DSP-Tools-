@@ -32,7 +32,7 @@ from app.composer.score import BEATS_PER_BAR, Score, ScoreTrack
 from app.dsp import SR
 from app.dsp.core import biquad
 from app.dsp.effects import compressor, delay, duck_envelope, fdn_reverb, saturate
-from app.dsp.master import master, measure
+from app.dsp.master import _SILENCE_LUFS, master, measure
 from app.dsp.presets import PRESET_META, PRESETS
 from app.render.quality import Quality
 
@@ -123,7 +123,6 @@ _DURATION_TOLERANCE_S = 3.0
 _TAIL_MARGIN_S = 0.25
 _BLOCK = 1 << 16  # samples processed at a time by the streaming helpers
 _PEAK_FLOOR_DB = -120.0
-_SILENCE_LUFS = -69.0  # at or below this the mix is silent (as in ``master``)
 
 
 @dataclass
@@ -184,25 +183,34 @@ def automation_curve(score: Score, track_id: str, param: str, n: int, default: f
     """Per-sample float32 curve of ``n`` samples for one track parameter, or None.
 
     Each matching ``Automation`` ramps linearly from ``start`` to ``end`` over every
-    occurrence of its section. The parameter is ``default`` until the first ramp and
-    then holds the last ramp's ``end`` (through the tail, too) until another ramp of
-    it starts. None when the track has no automation of that parameter (nothing to
-    allocate). Values are 0-1: for ``cutoff`` and ``gain`` see ``Instrument.render``;
-    ``reverb_send`` is the absolute linear send into the reverb bus.
+    occurrence of its section. The parameter is ``default`` until the first ramp.
+    After a ramp its ``end`` is held through the following sections whose energy is at
+    most that of the section the ramp ended in (an outro's darkening carries into the
+    ending); the first louder section returns it to ``default`` until the next ramp
+    (a break's reverb or an intro's filter does not leak into the drop). The tail
+    after the last section continues its state. None when the track has no
+    automation of that parameter (nothing to allocate). Values are 0-1: for
+    ``cutoff`` and ``gain`` see ``Instrument.render``; ``reverb_send`` is the
+    absolute linear send into the reverb bus.
     """
-    autos = [a for a in score.automations if a.track == track_id and a.param == param]
-    if not autos:
+    ramps = {a.section: (a.start, a.end) for a in score.automations if a.track == track_id and a.param == param}
+    if not ramps:
         return None
-    ramps = sorted((lo, hi, auto.start, auto.end) for auto in autos
-                   for name, lo, hi in _section_spans(score) if name == auto.section and lo < n)
-    curve = np.empty(n, np.float32)
-    held, pos = default, 0
-    for lo, hi, start, end in ramps:
-        curve[pos:lo] = held
-        ramp = np.linspace(start, end, hi - lo, dtype=np.float32)
-        curve[lo:min(hi, n)] = ramp[:min(hi, n) - lo]
-        held, pos = end, max(pos, min(hi, n))
-    curve[pos:] = held
+    curve = np.full(n, default, np.float32)
+    held, held_energy = default, math.inf  # the value carried on, and the energy it may carry into
+    hi = 0
+    for sec, (name, lo, hi) in zip(score.sections, _section_spans(score)):
+        if lo >= n:
+            break
+        if name in ramps:
+            start, end = ramps[name]
+            curve[lo:min(hi, n)] = np.linspace(start, end, hi - lo, dtype=np.float32)[:min(hi, n) - lo]
+            held, held_energy = end, sec.energy
+        elif sec.energy <= held_energy:
+            curve[lo:min(hi, n)] = held
+        else:
+            held, held_energy = default, math.inf
+    curve[min(hi, n):] = held
     return curve
 
 

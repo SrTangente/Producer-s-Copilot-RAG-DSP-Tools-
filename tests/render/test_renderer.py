@@ -153,6 +153,56 @@ def test_pad_does_not_jump_back_to_bright_after_the_outro(tmp_path, house_score)
     assert abs(jump) < 3.0, jump
 
 
+def _seam_jump_db(score, stem, section):
+    """Level change (dB) of a stem across the start of ``section``, 0.5 s either side."""
+    start = 0
+    for sec in score.sections:
+        if sec.name == section:
+            break
+        start += sec.bars * 4
+    seam, half = round(start * 60 / score.bpm * SR), SR // 2
+    return 20 * np.log10(rms(stem[seam:seam + half]) / rms(stem[seam - half:seam]))
+
+
+def test_pad_never_jumps_up_into_the_ending(tmp_path, house_score):
+    """Unmodified score, ending fade included: the ending may only get quieter."""
+    res = DSPRenderer(QUALITY["lite"]).render(house_score, tmp_path, lambda *_: None)
+    assert _seam_jump_db(house_score, sf.read(res.stems["pad"])[0], "ending") < 3.0
+
+
+def _energy_score(sections, automations):
+    return Score(60.0, Key.parse("A minor"), [SectionPlan(name, 1, energy, ["i"], []) for name, energy in sections],
+                 [], automations, [], 4.0 * len(sections))
+
+
+def test_intro_cutoff_does_not_darken_the_first_drop():
+    score = _energy_score([("intro", 0.3), ("drop", 1.0), ("outro", 0.3)],
+                          [Automation("pad", "cutoff", "intro", 0.36, 0.82)])
+    bar = 4 * SR
+    cutoff = automation_curve(score, "pad", "cutoff", 13 * SR, default=1.0)
+    assert cutoff[bar - 1] == pytest.approx(0.82, abs=1e-4)
+    assert np.all(cutoff[bar:] == 1.0)  # the drop is louder: back to the default, and it stays there
+
+
+def test_break_reverb_send_does_not_persist_into_the_second_drop():
+    score = _energy_score([("drop", 1.0), ("break", 0.4), ("drop", 1.0), ("outro", 0.3), ("ending", 0.3)],
+                          [Automation("pad", "reverb_send", "break", 0.3, 0.76)])
+    bar = 4 * SR
+    send = automation_curve(score, "pad", "reverb_send", 21 * SR, default=0.35)
+    assert np.all(send[:bar] == pytest.approx(0.35))
+    assert send[2 * bar - 1] == pytest.approx(0.76, abs=1e-4)
+    assert np.all(send[2 * bar:] == pytest.approx(0.35))  # second drop, outro, ending and tail
+
+
+def test_held_value_carries_into_quieter_or_equal_sections_only():
+    score = _energy_score([("outro", 0.3), ("ending", 0.3), ("coda", 0.2), ("lift", 0.5), ("fall", 0.1)],
+                          [Automation("pad", "cutoff", "outro", 0.8, 0.2)])
+    bar = 4 * SR
+    cutoff = automation_curve(score, "pad", "cutoff", 21 * SR, default=1.0)
+    assert np.all(cutoff[bar:3 * bar] == pytest.approx(0.2, abs=1e-4))  # ending (equal) and coda (quieter)
+    assert np.all(cutoff[3 * bar:] == 1.0)  # once a louder section resets it, it stays at the default
+
+
 @pytest.mark.parametrize("bpm", [60.0, 87.0, 121.0, 176.0])
 def test_tail_keeps_the_song_within_three_seconds(bpm):
     half_bar = 0.5 * 4 * 60.0 / bpm  # how far the score can sit from the requested length
