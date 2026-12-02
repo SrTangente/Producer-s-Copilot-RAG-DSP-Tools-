@@ -11,6 +11,8 @@ from app.composer.score import Automation, Note, Score, ScoreTrack, SectionPlan
 from app.composer.genres import TrackSpec
 from app.composer.theory import Key
 from app.dsp import SR
+from app.dsp import master as master_module
+from app.dsp.master import measure
 from app.render import renderer as renderer_module
 from app.render.quality import QUALITY
 from app.render.renderer import DSPRenderer, automation_curve, encode_mp3, tail_seconds
@@ -38,7 +40,6 @@ def test_ambient_target(tmp_path):
     assert res.report["master"]["after"]["lufs_i"] == pytest.approx(-16, abs=0.5)
 
 
-
 @pytest.mark.parametrize("genre", ["dnb", "trap"])
 def test_lite_master_lands_in_heavily_limited_genres(tmp_path, genre):
     """Mixes the master must limit hard, at the lite profile's x2 oversampling."""
@@ -46,6 +47,7 @@ def test_lite_master_lands_in_heavily_limited_genres(tmp_path, genre):
     after = res.report["master"]["after"]
     assert after["lufs_i"] == pytest.approx(-14, abs=0.5) and after["true_peak_dbfs"] <= -1.0
     assert "warning" not in res.report["master"]
+
 
 def test_kick_ducks_bass(tmp_path, house_score):
     res = DSPRenderer(QUALITY["lite"]).render(house_score, tmp_path, lambda *_: None)
@@ -112,7 +114,43 @@ def test_automation_curve_ramps_every_occurrence_of_its_section():
     assert automation_curve(score, "pad", "reverb_send", n, default=0.3) is None
     assert automation_curve(score, "lead", "cutoff", n, default=1.0) is None
     gain = automation_curve(score, "pad", "gain", n, default=1.0)
+    assert np.all(gain[:bar] == 1.0)  # before the first automation: the default
     assert gain[bar] == 1.0 and gain[3 * bar - 1] == pytest.approx(0.5, abs=1e-4)
+    assert np.all(gain[3 * bar:] == pytest.approx(0.5, abs=1e-4))  # held after it, tail included
+
+
+def test_automation_holds_its_end_value_until_the_next_one_starts():
+    sections = [SectionPlan(name, 1, 0.5, ["i"], []) for name in ("intro", "drop", "outro", "ending")]
+    score = Score(60.0, Key.parse("A minor"), sections, [], [
+        Automation("pad", "cutoff", "intro", 0.2, 0.8), Automation("pad", "cutoff", "outro", 0.8, 0.2),
+        Automation("pad", "reverb_send", "drop", 0.3, 0.7)], [], 16.0)
+    bar, n = 4 * SR, 17 * SR
+    cutoff = automation_curve(score, "pad", "cutoff", n, default=1.0)
+    assert np.all(cutoff[bar:2 * bar] == pytest.approx(0.8, abs=1e-4))  # drop holds the intro's end
+    assert np.all(cutoff[3 * bar:] == pytest.approx(0.2, abs=1e-4))  # ending and tail hold the outro's end
+    send = automation_curve(score, "pad", "reverb_send", n, default=0.35)
+    assert np.all(send[:bar] == pytest.approx(0.35)) and np.all(send[2 * bar:] == pytest.approx(0.7, abs=1e-4))
+
+
+def test_pad_does_not_jump_back_to_bright_after_the_outro(tmp_path, house_score):
+    """The outro sweeps the pad's cutoff down to 0.2; the ending must not reopen it.
+
+    The ending's own fade (gain 1 -> 0, about -10 dB per second here) is left out so
+    the 0.5 s windows compare brightness, not that intended fade.
+    """
+    house_score.automations = [a for a in house_score.automations
+                               if not (a.section == "ending" and a.param == "gain")]
+    res = DSPRenderer(QUALITY["lite"]).render(house_score, tmp_path, lambda *_: None)
+    pad = sf.read(res.stems["pad"])[0]
+    start = 0
+    for sec in house_score.sections:
+        if sec.name == "ending":
+            break
+        start += sec.bars * 4
+    seam = round(start * 60 / house_score.bpm * SR)
+    half = SR // 2
+    jump = 20 * np.log10(rms(pad[seam:seam + half]) / rms(pad[seam - half:seam]))
+    assert abs(jump) < 3.0, jump
 
 
 @pytest.mark.parametrize("bpm", [60.0, 87.0, 121.0, 176.0])
@@ -164,3 +202,110 @@ def test_encode_mp3_falls_back_to_ffmpeg(tmp_path, monkeypatch):
     dst = encode_mp3(_tone_wav(tmp_path / "a.wav"), tmp_path / "a.mp3")
     assert sf.info(dst).format == "MP3"
     assert dst.stat().st_size == pytest.approx(192_000 / 8 * 10, rel=0.1)
+
+
+def _wrap_nonlinear_stages(monkeypatch, losses, current):
+    """Record, per track, how much crest (peak over active RMS, dB) the clip and saturation stages remove."""
+    def crest(x):
+        level = renderer_module.active_rms(x)
+        return 20 * np.log10(np.abs(x).max() / level) if level > 0 else 0.0
+
+    for name in ("_saturate_in_place", "_soft_clip_in_place"):
+        real = getattr(renderer_module, name)
+
+        def wrapped(x, *args, _real=real, **kwargs):
+            before = crest(x)
+            _real(x, *args, **kwargs)
+            losses[current[0]] = losses.get(current[0], 0.0) + before - crest(x)
+
+        monkeypatch.setattr(renderer_module, name, wrapped)
+
+
+@pytest.mark.parametrize("genre", ["lofi", "trap"])
+def test_drum_hits_are_not_clipped(tmp_path, monkeypatch, genre):
+    """Saturated (lofi) and 808 (trap) drums lose at most 2 dB of peak to any waveshaping."""
+    losses, current = {}, [None]
+    _wrap_nonlinear_stages(monkeypatch, losses, current)
+    score = make_score(genre)
+
+    def progress(stage, _fraction):
+        current[0] = stage.split(":", 1)[-1]
+
+    DSPRenderer(QUALITY["lite"]).render(score, tmp_path, progress)
+    drums = [t.spec.id for t in score.tracks if t.spec.role in ("kick", "snare", "clap", "hat_closed", "hat_open")]
+    assert drums and all(losses.get(d, 0.0) <= 2.0 for d in drums), losses
+
+
+def test_premaster_sits_at_minus_20_lufs_unless_its_peak_says_lower(tmp_path, house_score):
+    res = DSPRenderer(QUALITY["lite"]).render(house_score, tmp_path, lambda *_: None)
+    pre = sf.read(res.premaster_flac, dtype="float32")[0]
+    lufs = measure(pre, detailed=False)["lufs_i"]
+    peak_db = 20 * np.log10(np.abs(pre).max())
+    assert lufs <= -20.0 + 0.1 and peak_db <= -1.0 + 0.01
+    assert lufs >= -20.0 - 0.1 or peak_db >= -1.0 - 0.05  # only the peak guard may lower it
+
+
+def test_trap_master_does_not_pump(tmp_path, monkeypatch):
+    """The hardest-limited genre: 50 ms windows dipping > 2 dB <= 3 %, gain reduction <= 5 dB."""
+    captured = {}
+    real = master_module.limiter
+
+    def limiter(x, ceiling_dbtp, *args, pre_gain_db=0.0, **kwargs):
+        captured["in"] = np.array(x, copy=True) * np.float32(10 ** (pre_gain_db / 20))
+        y = real(x, ceiling_dbtp, *args, pre_gain_db=pre_gain_db, **kwargs)
+        captured["out"] = np.array(y, copy=True)
+        return y
+
+    monkeypatch.setattr(master_module, "limiter", limiter)
+    DSPRenderer(QUALITY["full"]).render(make_score("trap"), tmp_path, lambda *_: None)
+
+    def gain_reduction(win):
+        m = len(captured["in"]) // win
+        a = captured["in"][:m * win].astype(np.float64).reshape(m, -1)
+        b = captured["out"][:m * win].astype(np.float64).reshape(m, -1)
+        ra, rb = np.sqrt((a ** 2).mean(1)), np.sqrt((b ** 2).mean(1))
+        keep = ra > 10 ** (-50 / 20)
+        return 20 * np.log10(rb[keep] / ra[keep])
+
+    assert (gain_reduction(int(0.05 * SR)) < -2.0).mean() <= 0.03
+    assert gain_reduction(int(0.005 * SR)).min() >= -5.0
+
+
+def _small_score(tracks, automations=(), genre="house"):
+    section = SectionPlan("a", 4, 0.8, ["i"], [t.spec.id for t in tracks])
+    return Score(120.0, Key.parse("A minor"), [section], list(tracks), list(automations), [], 16.0, genre=genre)
+
+
+def _pad_track():
+    return ScoreTrack(TrackSpec("pad", "pad", "warm_pad"), [Note(b, 4.0, 57, 0.8) for b in (0, 4, 8, 12)])
+
+
+def test_reverb_send_automation_raises_the_reverb_bus(tmp_path, monkeypatch):
+    energy = []
+    real = renderer_module.fdn_reverb
+
+    def reverb(chunk, *args, **kwargs):
+        energy.append(float(np.sum(chunk.astype(np.float64) ** 2)))
+        return real(chunk, *args, **kwargs)
+
+    monkeypatch.setattr(renderer_module, "fdn_reverb", reverb)
+    renderer = DSPRenderer(QUALITY["lite"])
+    renderer.render(_small_score([_pad_track()]), tmp_path / "a", lambda *_: None)
+    plain, energy[:] = sum(energy), []
+    renderer.render(_small_score([_pad_track()], [Automation("pad", "reverb_send", "a", 1.0, 1.0)]),
+                    tmp_path / "b", lambda *_: None)
+    # the pad's default send is 0.35; an automated send of 1.0 is ~9 dB more into the bus
+    assert 10 * np.log10(sum(energy) / plain) == pytest.approx(20 * np.log10(1.0 / 0.35), abs=0.5)
+
+
+def test_only_tracks_that_ask_for_it_are_ducked(tmp_path):
+    kick = ScoreTrack(TrackSpec("kick", "kick", "kick_house"), [Note(b, 0.5, 36, 1.0) for b in range(16)])
+    lead = ScoreTrack(TrackSpec("lead", "lead", "saw_lead"), [Note(b, 1.0, 69, 0.8) for b in range(16)])
+    with_kick = DSPRenderer(QUALITY["lite"]).render(_small_score([kick, lead, _pad_track()]), tmp_path / "a",
+                                                    lambda *_: None)
+    without = DSPRenderer(QUALITY["lite"]).render(_small_score([lead, _pad_track()]), tmp_path / "b",
+                                                  lambda *_: None)
+    lead_a, lead_b = sf.read(with_kick.stems["lead"])[0], sf.read(without.stems["lead"])[0]
+    pad_a, pad_b = sf.read(with_kick.stems["pad"])[0], sf.read(without.stems["pad"])[0]
+    assert np.array_equal(lead_a, lead_b)  # saw_lead: PresetMeta.duck is False
+    assert rms(pad_a - pad_b) > 0.1 * rms(pad_b)  # warm_pad: ducked under the kick

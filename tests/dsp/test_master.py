@@ -24,7 +24,6 @@ def test_hits_loudness_and_ceiling(target, rendered_drum_and_bass_mix):
     assert "warning" not in report
 
 
-
 @pytest.mark.parametrize("target", [-14.0, -16.0])
 def test_hits_loudness_and_ceiling_with_lite_oversampling(target, rendered_drum_and_bass_mix):
     """x2 detection under-reads some inter-sample peaks; the corrective pass must still land."""
@@ -32,6 +31,15 @@ def test_hits_loudness_and_ceiling_with_lite_oversampling(target, rendered_drum_
     assert report["after"]["lufs_i"] == pytest.approx(target, abs=0.5)
     assert report["after"]["true_peak_dbfs"] <= -1.0 and measure(y)["true_peak_dbfs"] <= -1.0
     assert "warning" not in report
+    assert report["ceiling_db"] < -1.0  # the corrective pass tightened the limiter
+
+
+def test_report_names_the_ceiling_used(rendered_drum_and_bass_mix):
+    _, report = master(rendered_drum_and_bass_mix, -14.0, -1.0, oversample=4)
+    assert report["ceiling_db"] <= -1.0
+    _, silent = master(np.zeros((SR, 2), np.float32), -14.0, -1.0, oversample=4)
+    assert silent["ceiling_db"] == -1.0
+
 
 def _intersample_signal():
     t = np.arange(SR) / SR

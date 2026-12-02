@@ -231,7 +231,8 @@ def master(x_stereo: np.ndarray, lufs_target: float, ceiling_dbtp: float, oversa
 
     Returns ``(audio, report)`` with ``report`` holding ``before`` and ``after``
     (``measure`` of the input and the output), the total ``gain_db`` applied ahead
-    of the limiter and the number of search ``iterations``.
+    of the limiter, the limiter ceiling actually used (``ceiling_db``, below the
+    requested one after a corrective pass) and the number of search ``iterations``.
 
     The search (up to 4 iterations) adds the remaining loudness error to the gain
     and stops within 0.3 LU; it limits with sample-peak detection (``oversample=1``)
@@ -249,6 +250,7 @@ def master(x_stereo: np.ndarray, lufs_target: float, ceiling_dbtp: float, oversa
     before = measure(x)
     if before["lufs_i"] <= _SILENCE_LUFS:
         return x.copy(), {"before": before, "after": before, "gain_db": 0.0, "iterations": 0,
+                          "ceiling_db": ceiling_dbtp,
                           "warning": "The mix is silent, so there is no loudness to target."}
     bus = _bus_chain(x)
     lufs = measure(bus, detailed=False)["lufs_i"]
@@ -276,7 +278,8 @@ def master(x_stereo: np.ndarray, lufs_target: float, ceiling_dbtp: float, oversa
             limit_ceiling -= cut
             gain_db = _clamp_gain(gain_db - error + cut)  # a lower ceiling also lowers a limited signal's loudness
             bus = _bus_chain(x, out=bus)
-    report = {"before": before, "after": after, "gain_db": gain_db, "iterations": iterations}
+    report = {"before": before, "after": after, "gain_db": gain_db, "iterations": iterations,
+              "ceiling_db": limit_ceiling}
     if abs(error) > _PROMISED_TOLERANCE or overshoot > 0:
         report["warning"] = (
             f"Could not reach {lufs_target:g} LUFS within 0.5 LU under a {ceiling_dbtp:g} dBTP ceiling; "

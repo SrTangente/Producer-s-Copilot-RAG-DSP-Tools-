@@ -9,7 +9,8 @@ first so its ``duck_envelope`` can sidechain the tracks whose preset asks for it
 
 Gain staging: every stem is normalised to its role's level (``ROLE_CHAIN``, RMS over
 its active part), then ``TrackSpec.gain_db`` is added, and the summed mix is set to
-``MIX_RMS_DB`` before the master, which brings it to the genre's loudness target.
+``PREMASTER_LUFS`` integrated (BS.1770, gated) before the master, which brings it to
+the genre's loudness target. Only a -1 dBFS sample-peak guard may set it lower.
 """
 
 import math
@@ -31,7 +32,7 @@ from app.composer.score import BEATS_PER_BAR, Score, ScoreTrack
 from app.dsp import SR
 from app.dsp.core import biquad
 from app.dsp.effects import compressor, delay, duck_envelope, fdn_reverb, saturate
-from app.dsp.master import master
+from app.dsp.master import master, measure
 from app.dsp.presets import PRESET_META, PRESETS
 from app.render.quality import Quality
 
@@ -43,11 +44,15 @@ class RoleChain:
     """Insert chain and sends of one role.
 
     ``level_db`` is the stem's RMS (dBFS, over its active part) before
-    ``TrackSpec.gain_db`` and ``STEM_TRIM_DB``; the levels are relative to a kick at
-    -10. ``comp`` is ``(threshold above level_db, ratio, attack_ms, release_ms)``.
-    ``crest_db`` (None: off) soft-clips peaks more than that above the stem's RMS, so
-    drum transients do not leave the master limiting by many dB.
-    Sends are linear amounts into the reverb and delay buses (post-fader).
+    ``TrackSpec.gain_db`` and ``STEM_TRIM_DB``; the levels are relative to each other.
+    ``comp`` is ``(threshold above level_db, ratio, attack_ms, release_ms)``.
+    ``peak_db`` (drums) stages the finished stem by its sample peak instead of its
+    RMS: a hit's 100 ms RMS says little about its peak (a snare's noise spikes sit
+    ~24 dB above it, a kick's ~17), and the peaks are what the master must hold under
+    its ceiling. Drums are never clipped. ``crest_db`` (None: off) soft-clips tonal
+    peaks more than that above the stem's RMS. Sends are absolute linear amounts (0-1) into the reverb and delay
+    buses, post-fader; a ``reverb_send`` automation replaces ``reverb_send`` (see
+    ``automation_curve``).
     """
 
     level_db: float
@@ -56,24 +61,25 @@ class RoleChain:
     reverb_send: float
     delay_send: float
     crest_db: float | None = None
+    peak_db: float | None = None
 
 
 ROLE_CHAIN: dict[str, RoleChain] = {
     "kick": RoleChain(-10.0, (("hp", 30.0, 0.0, 0.707), ("peak", 350.0, -3.0, 1.2), ("peak", 4000.0, 2.0, 1.0)),
-                      (2.0, 3.0, 10.0, 80.0), 0.0, 0.0, 12.0),
+                      (2.0, 3.0, 10.0, 80.0), 0.0, 0.0, peak_db=1.0),
     "bass": RoleChain(-12.0, (("hp", 35.0, 0.0, 0.707), ("peak", 250.0, -2.0, 1.0)),
                       (0.0, 4.0, 10.0, 120.0), 0.0, 0.0, 15.0),
     "snare": RoleChain(-13.0, (("hp", 100.0, 0.0, 0.707), ("peak", 200.0, 1.5, 1.0)),
-                       (2.0, 3.0, 5.0, 100.0), 0.15, 0.0, 12.0),
-    "clap": RoleChain(-14.0, (("hp", 200.0, 0.0, 0.707),), (2.0, 3.0, 5.0, 100.0), 0.2, 0.05, 12.0),
-    "hat_closed": RoleChain(-17.0, (("hp", 500.0, 0.0, 0.707),), None, 0.05, 0.0, 15.0),
-    "hat_open": RoleChain(-16.0, (("hp", 400.0, 0.0, 0.707),), None, 0.1, 0.0, 15.0),
-    "pad": RoleChain(-12.0, (("hp", 150.0, 0.0, 0.707), ("peak", 400.0, -2.0, 1.0)),
+                       (2.0, 3.0, 5.0, 100.0), 0.15, 0.0, peak_db=1.0),
+    "clap": RoleChain(-14.0, (("hp", 200.0, 0.0, 0.707),), (2.0, 3.0, 5.0, 100.0), 0.2, 0.05, peak_db=-1.0),
+    "hat_closed": RoleChain(-17.0, (("hp", 500.0, 0.0, 0.707),), None, 0.05, 0.0, peak_db=4.0),
+    "hat_open": RoleChain(-16.0, (("hp", 400.0, 0.0, 0.707),), None, 0.1, 0.0, peak_db=4.0),
+    "pad": RoleChain(-9.0, (("hp", 150.0, 0.0, 0.707), ("peak", 400.0, -2.0, 1.0)),
                      (0.0, 2.0, 30.0, 250.0), 0.35, 0.0, 15.0),
     "keys": RoleChain(-13.0, (("hp", 120.0, 0.0, 0.707),), (0.0, 2.5, 15.0, 200.0), 0.25, 0.1, 15.0),
     "lead": RoleChain(-11.0, (("hp", 200.0, 0.0, 0.707), ("peak", 3000.0, 1.5, 1.0)),
                       (0.0, 3.0, 10.0, 150.0), 0.2, 0.18, 15.0),
-    "pluck": RoleChain(-12.0, (("hp", 150.0, 0.0, 0.707),), (0.0, 2.5, 5.0, 150.0), 0.2, 0.15, 14.0),
+    "pluck": RoleChain(-14.0, (("hp", 150.0, 0.0, 0.707),), (0.0, 2.5, 5.0, 150.0), 0.2, 0.15, 14.0),
     "texture": RoleChain(-14.0, (("hp", 200.0, 0.0, 0.707),), None, 0.1, 0.0, 20.0),
     "fx": RoleChain(-18.0, (("hp", 150.0, 0.0, 0.707),), None, 0.3, 0.1, 15.0),
 }
@@ -92,19 +98,21 @@ class GenreFx:
 
 
 GENRE_FX: dict[str, GenreFx] = {
-    "house": GenreFx(1.8, 0.75, 0.35, 7.0, 150.0),
-    "dnb": GenreFx(1.4, 0.5, 0.3, 6.0, 120.0),
-    "synthwave": GenreFx(2.5, 0.75, 0.4, 4.5, 180.0),
-    "trap": GenreFx(1.6, 0.5, 0.3, 4.0, 160.0),
+    "house": GenreFx(1.8, 0.75, 0.35, 8.0, 150.0),
+    "dnb": GenreFx(1.4, 0.5, 0.3, 8.0, 120.0),
+    "synthwave": GenreFx(2.5, 0.75, 0.4, 7.0, 150.0),
+    "trap": GenreFx(1.6, 0.5, 0.3, 9.0, 130.0),
     "lofi": GenreFx(1.5, 0.5, 0.3, 0.0, 150.0),
     "ambient": GenreFx(4.0, 0.75, 0.45, 0.0, 150.0),
 }
 _DEFAULT_FX = GenreFx(1.6, 0.75, 0.35, 0.0, 150.0)
 
 STEM_TRIM_DB = -12.0  # every stem sits this far below its role level, so the sum has headroom
-MIX_RMS_DB = -18.0  # the summed mix is set to this RMS before the master...
+PREMASTER_LUFS = -20.0  # the summed mix is set to this integrated loudness before the master...
 MIX_PEAK_DB = -1.0  # ...unless that would put its sample peak above this (the premaster is 16 bit)
 _SATURATION_MIX = 0.6
+_SATURATION_PEAK = 10.0 ** (-3.0 / 20.0)  # stems are saturated with their peak here (<= ~2 dB of squash)
+_DUCK_STEP = 64  # the duck envelope is kept as its minimum over every 64 samples
 _REVERB = {"predelay_ms": 20.0, "damping": 0.45, "size": 1.0}
 _DELAY_FILTER = {"hp": 300.0, "lp": 4500.0}
 _FX_CHUNK_S = 15.0  # reverb and delay run on chunks this long (overlap-add of their tails)
@@ -115,6 +123,7 @@ _DURATION_TOLERANCE_S = 3.0
 _TAIL_MARGIN_S = 0.25
 _BLOCK = 1 << 16  # samples processed at a time by the streaming helpers
 _PEAK_FLOOR_DB = -120.0
+_SILENCE_LUFS = -69.0  # at or below this the mix is silent (as in ``master``)
 
 
 @dataclass
@@ -123,7 +132,7 @@ class RenderResult:
 
     ``stems`` maps track id to a mono 16-bit FLAC; ``report`` holds ``master`` (the
     ``master()`` report), ``stems`` (``[{id, role, preset, peak_db, rms_db}]``),
-    ``premaster_rms_db``, ``render_seconds`` and the ``quality`` profile name.
+    ``premaster_lufs``, ``premaster_rms_db``, ``render_seconds`` and the ``quality`` profile name.
     """
 
     mix_wav: Path
@@ -175,20 +184,25 @@ def automation_curve(score: Score, track_id: str, param: str, n: int, default: f
     """Per-sample float32 curve of ``n`` samples for one track parameter, or None.
 
     Each matching ``Automation`` ramps linearly from ``start`` to ``end`` over every
-    occurrence of its section; the curve is ``default`` everywhere else. None when the
-    track has no automation of that parameter (nothing to allocate).
+    occurrence of its section. The parameter is ``default`` until the first ramp and
+    then holds the last ramp's ``end`` (through the tail, too) until another ramp of
+    it starts. None when the track has no automation of that parameter (nothing to
+    allocate). Values are 0-1: for ``cutoff`` and ``gain`` see ``Instrument.render``;
+    ``reverb_send`` is the absolute linear send into the reverb bus.
     """
     autos = [a for a in score.automations if a.track == track_id and a.param == param]
     if not autos:
         return None
-    curve = np.full(n, default, np.float32)
-    spans = _section_spans(score)
-    for auto in autos:
-        for name, lo, hi in spans:
-            if name != auto.section or lo >= n:
-                continue
-            ramp = np.linspace(auto.start, auto.end, hi - lo, dtype=np.float32)
-            curve[lo:min(hi, n)] = ramp[:min(hi, n) - lo]
+    ramps = sorted((lo, hi, auto.start, auto.end) for auto in autos
+                   for name, lo, hi in _section_spans(score) if name == auto.section and lo < n)
+    curve = np.empty(n, np.float32)
+    held, pos = default, 0
+    for lo, hi, start, end in ramps:
+        curve[pos:lo] = held
+        ramp = np.linspace(start, end, hi - lo, dtype=np.float32)
+        curve[lo:min(hi, n)] = ramp[:min(hi, n) - lo]
+        held, pos = end, max(pos, min(hi, n))
+    curve[pos:] = held
     return curve
 
 
@@ -241,7 +255,12 @@ def _eq_in_place(x: np.ndarray, bands: tuple[Band, ...]) -> None:
 
 
 def _saturate_in_place(x: np.ndarray, drive_db: float) -> None:
-    """``saturate`` is memoryless, so block by block equals the whole signal at once."""
+    """``saturate`` with the stem's peak at -3 dBFS, so the drive warms the body without
+    flattening the transients. Memoryless, so block by block equals one pass."""
+    peak = _peak(x)
+    if peak <= 0:
+        return
+    x *= np.float32(_SATURATION_PEAK / peak)
     for lo in range(0, len(x), _BLOCK):
         x[lo:lo + _BLOCK] = saturate(x[lo:lo + _BLOCK], drive_db, _SATURATION_MIX)
 
@@ -257,6 +276,14 @@ def _soft_clip_in_place(x: np.ndarray, threshold: float) -> None:
 
 def _peak(x: np.ndarray) -> float:
     return max((float(np.abs(x[lo:lo + _BLOCK]).max()) for lo in range(0, len(x), _BLOCK)), default=0.0)
+
+
+def _apply_duck(x: np.ndarray, duck: np.ndarray) -> None:
+    """Multiply by a duck envelope kept every ``_DUCK_STEP`` samples, interpolated per block."""
+    points = np.arange(len(duck)) * _DUCK_STEP
+    for lo in range(0, len(x), _BLOCK):
+        seg = x[lo:lo + _BLOCK]
+        seg *= np.interp(np.arange(lo, lo + len(seg)), points, duck).astype(np.float32)
 
 
 def _write_pcm16(path: Path, x: np.ndarray, fmt: str) -> None:
@@ -405,10 +432,12 @@ class DSPRenderer:
             _saturate_in_place(x, meta.saturation_db)
         if chain.crest_db is not None:
             _soft_clip_in_place(x, active_rms(x) * 10.0 ** (chain.crest_db / 20.0))
-        target = 10.0 ** ((chain.level_db + spec.gain_db + STEM_TRIM_DB) / 20.0)
-        x *= np.float32(target / max(active_rms(x), 1e-12))
+        if chain.peak_db is not None:
+            x *= np.float32(10.0 ** ((chain.peak_db + spec.gain_db + STEM_TRIM_DB) / 20.0) / max(_peak(x), 1e-12))
+        else:
+            x *= np.float32(10.0 ** ((chain.level_db + spec.gain_db + STEM_TRIM_DB) / 20.0) / max(active_rms(x), 1e-12))
         if duck is not None and meta.duck:
-            x *= duck
+            _apply_duck(x, duck)
         return x
 
     def render(self, score: Score, out_dir: Path, progress: Callable[[str, float], None]) -> RenderResult:
@@ -448,7 +477,8 @@ class DSPRenderer:
             progress(f"rendering:{spec.id}", 0.7 * index / len(order))
             stem = self._stage(track, score, n, duck)
             if index == 0 and kicks and wants_duck:
-                duck = duck_envelope(stem, fx.duck_db, fx.duck_release_ms)
+                duck = np.minimum.reduceat(duck_envelope(stem, fx.duck_db, fx.duck_release_ms),
+                                           np.arange(0, n, _DUCK_STEP))
             path = stem_dir / _stem_filename(spec.id, taken)
             _write_pcm16(path, stem, "FLAC")
             stems[spec.id] = path
@@ -472,9 +502,11 @@ class DSPRenderer:
                      rev_bus, mix, decay + 0.25)
         del rev_bus
         mix[score_n:] *= np.cos(np.linspace(0.0, math.pi / 2.0, tail_n, dtype=np.float32))[:, None]
-        level, peak = _rms(mix), _peak(mix)
-        if level > 0:
-            mix *= np.float32(min(10.0 ** (MIX_RMS_DB / 20.0) / level, 10.0 ** (MIX_PEAK_DB / 20.0) / peak))
+        loudness, peak = measure(mix, detailed=False)["lufs_i"], _peak(mix)
+        if peak > 0 and loudness > _SILENCE_LUFS:
+            gain_db = min(PREMASTER_LUFS - loudness, MIX_PEAK_DB - _db(peak))
+            mix *= np.float32(10.0 ** (gain_db / 20.0))
+            loudness += gain_db
         premaster = out_dir / "premaster.flac"
         _write_pcm16(premaster, mix, "FLAC")
         premaster_rms_db = round(_db(_rms(mix)), 2)
@@ -490,6 +522,7 @@ class DSPRenderer:
         _write_pcm16(mix_wav, mastered, "WAV")
         del mastered
         mix_mp3 = encode_mp3(mix_wav, out_dir / "mix.mp3")
-        report = {"master": master_report, "stems": stem_report, "premaster_rms_db": premaster_rms_db,
+        report = {"master": master_report, "stems": stem_report, "premaster_lufs": round(loudness, 2),
+                  "premaster_rms_db": premaster_rms_db,
                   "render_seconds": round(time.perf_counter() - started, 2), "quality": self.quality.name}
         return RenderResult(mix_wav, mix_mp3, premaster, stems, report)
