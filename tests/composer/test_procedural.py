@@ -79,11 +79,11 @@ def test_full_song_per_genre(genre):
     assert validate_score(score)[1] == []  # nothing needed fixing
 
 
-
 def test_score_carries_its_genre():
     b = merge_parts([BriefPart({"genre": "ambient"}, "text")], 60, seed=3)
     score = expand_plan(plan_procedural(b), b)
     assert score.genre == "ambient" and score.to_dict()["genre"] == "ambient"
+
 
 def test_deterministic():
     b = merge_parts([], 90, seed=11)
@@ -327,7 +327,8 @@ def test_ending_fades_from_where_the_song_left_off():
     assert ending and outro
     for track, auto in ending.items():
         assert (auto.param, auto.end) == ("gain", 0.0)
-        assert auto.start == outro.get(track, 0.5)  # picks up the outro's half level
+        assert auto.start == outro.get(track, 0.85)  # picks up the outro's level (about -6 dB)
+    assert set(outro.values()) == {0.85}  # the outro fades by about 6 dB, not 20
 
     no_outro = [s for s in plan.sections if s.name != "outro"]
     starts = {a.start for a in _automations(no_outro, plan.tracks, GENRES["lofi"], 0.5)

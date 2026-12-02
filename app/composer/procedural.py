@@ -20,6 +20,7 @@ _BASE_ENERGY = {"intro": 0.3, "outro": 0.3, "break": 0.4, "bridge": 0.45, "devel
                 "build": 0.6, "verse": 0.6, "a": 0.6, "b": 0.8, "peak": 0.85, "chorus": 0.9,
                 "hook": 0.95, "drop": 1.0}
 _FADE_OUT_GENRES = ("lofi", "ambient", "synthwave")
+_OUTRO_LEVEL = 0.85  # gain automation the fade-out outros end on: about -6 dB (0-1 spans -40..0 dB)
 _MIN_SCALE, _MAX_SCALE = 0.5, 1.6  # how far a form may be stretched before it is restructured
 _MOTIF_PRESETS = {"lofi": "ks_guitar", "ambient": "fm_bell"}
 _EIGHT_BAR_GRID = ("house", "trap", "dnb", "synthwave")  # intros of 8+ bars stay on 8s
@@ -214,13 +215,13 @@ def _automations(sections: list[SectionPlan], tracks: list[TrackSpec], genre: Ge
             autos += [Automation(t, "reverb_send", sec.name, 0.3, round(0.6 + 0.2 * brightness, 2))
                       for t in ids]
         elif sec.name == "outro" and genre.id in _FADE_OUT_GENRES:
-            autos += [Automation(t, "gain", sec.name, 1.0, 0.5) for t in sec.tracks]
+            autos += [Automation(t, "gain", sec.name, 1.0, _OUTRO_LEVEL) for t in sec.tracks]
         elif sec.name == "outro":
             autos += [Automation(t, "cutoff", sec.name, round(0.5 + 0.4 * brightness, 2), 0.2)
                       for t in chords]
         elif sec.name == ENDING:  # the held tonic dies away, from where the outro left it
             before = sections[index - 1].name if index else ""
-            level = 0.5 if before == "outro" and genre.id in _FADE_OUT_GENRES else 1.0
+            level = _OUTRO_LEVEL if before == "outro" and genre.id in _FADE_OUT_GENRES else 1.0
             autos += [Automation(t, "gain", sec.name, level, 0.0) for t in sec.tracks]
     return autos
 
