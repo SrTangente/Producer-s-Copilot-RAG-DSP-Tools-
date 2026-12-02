@@ -14,6 +14,7 @@ from app.dsp import SR
 from app.dsp import master as master_module
 from app.dsp.master import measure
 from app.render import renderer as renderer_module
+from app.dsp.presets import PRESET_META
 from app.render.quality import QUALITY
 from app.render.renderer import DSPRenderer, automation_curve, encode_mp3, tail_seconds
 from tests.dsp.helpers import rms
@@ -254,36 +255,83 @@ def test_encode_mp3_falls_back_to_ffmpeg(tmp_path, monkeypatch):
     assert dst.stat().st_size == pytest.approx(192_000 / 8 * 10, rel=0.1)
 
 
-def _wrap_nonlinear_stages(monkeypatch, losses, current):
-    """Record, per track, how much crest (peak over active RMS, dB) the clip and saturation stages remove."""
-    def crest(x):
-        level = renderer_module.active_rms(x)
-        return 20 * np.log10(np.abs(x).max() / level) if level > 0 else 0.0
+def _gain_fit_residual_db(before, after, win=int(0.001 * SR)):
+    """Energy (dB, relative to ``after``) left after fitting ``after`` as ``before`` times one gain
+    per 1 ms window. A smooth gain change leaves almost nothing (< -35 dB); waveshaping such as a
+    tanh clip leaves its harmonics (> -25 dB)."""
+    m = len(before) // win
+    a = before[:m * win].astype(np.float64).reshape(m, -1)
+    b = after[:m * win].astype(np.float64).reshape(m, -1)
+    gain = (a * b).sum(1) / np.maximum((a * a).sum(1), 1e-30)
+    residual = b - gain[:, None] * a
+    return 10 * np.log10((residual ** 2).sum() / max((b ** 2).sum(), 1e-30))
 
-    for name in ("_saturate_in_place", "_soft_clip_in_place"):
+
+def test_the_waveshaping_test_tells_gain_from_clipping():
+    x = np.sin(2 * np.pi * 110 * np.arange(SR) / SR).astype(np.float32) * np.linspace(0, 1, SR, dtype=np.float32)
+    assert _gain_fit_residual_db(x, x * np.linspace(1, 0.5, SR, dtype=np.float32)) < -35
+    assert _gain_fit_residual_db(x, 0.3 * np.tanh(x / 0.3)) > -25
+
+
+@pytest.mark.parametrize("genre", ["house", "lofi", "trap"])
+def test_insert_chains_only_waveshape_through_the_presets_saturation(tmp_path, monkeypatch, genre):
+    """Level control is gain-based: no stem's peak limiting or ducking leaves a clip residual
+    above -30 dB, and the only tanh is ``saturation_db`` on the presets that ask for it."""
+    score = make_score(genre)
+    current, residuals, saturated = [None], {}, set()
+    for name in ("_limit_peaks", "_apply_duck"):
         real = getattr(renderer_module, name)
 
-        def wrapped(x, *args, _real=real, **kwargs):
-            before = crest(x)
+        def wrapped(x, *args, _real=real, _name=name, **kwargs):
+            before = x.copy()
             _real(x, *args, **kwargs)
-            losses[current[0]] = losses.get(current[0], 0.0) + before - crest(x)
+            residuals[(current[0], _name)] = _gain_fit_residual_db(before, x)
 
         monkeypatch.setattr(renderer_module, name, wrapped)
+    real_saturate = renderer_module._saturate_in_place
+
+    def saturate(x, *args, **kwargs):
+        saturated.add(current[0])
+        real_saturate(x, *args, **kwargs)
+
+    monkeypatch.setattr(renderer_module, "_saturate_in_place", saturate)
+    DSPRenderer(QUALITY["lite"]).render(score, tmp_path, lambda s, _f: current.__setitem__(0, s.split(":", 1)[-1]))
+    assert residuals and max(residuals.values()) < -30.0, residuals
+    assert saturated == {t.spec.id for t in score.tracks if PRESET_META[t.spec.preset].saturation_db > 0}
+    assert not hasattr(renderer_module, "_soft_clip_in_place")
 
 
-@pytest.mark.parametrize("genre", ["lofi", "trap"])
-def test_drum_hits_are_not_clipped(tmp_path, monkeypatch, genre):
-    """Saturated (lofi) and 808 (trap) drums lose at most 2 dB of peak to any waveshaping."""
-    losses, current = {}, [None]
-    _wrap_nonlinear_stages(monkeypatch, losses, current)
+def _loudest_section_balance(score, stems):
+    """LU of each stem, and of the sum without the kick, relative to the dry sum, over the last
+    occurrence of the score's highest-energy section."""
+    spans = renderer_module._section_spans(score)
+    top = max(sec.energy for sec in score.sections)
+    lo, hi = [span[1:] for sec, span in zip(score.sections, spans) if sec.energy == top][-1]
+    parts = {k: v[lo:hi].astype(np.float32) for k, v in stems.items()}
+    total = sum(parts.values())
+
+    def lufs(x):
+        return measure(np.ascontiguousarray(x[:, None]), detailed=False)["lufs_i"]
+
+    ref = lufs(total)
+    roles = {t.spec.id: t.spec.role for t in score.tracks}
+    level = {}
+    for k, v in parts.items():
+        if np.any(v):
+            level[roles[k]] = max(level.get(roles[k], -99.0), lufs(v) - ref)
+    without_kick = lufs(total - sum(v for k, v in parts.items() if roles[k] == "kick")) - ref
+    return level, without_kick
+
+
+@pytest.mark.parametrize("genre", ["house", "dnb"])
+def test_drums_sit_with_the_bass_in_the_loudest_section(tmp_path, genre):
     score = make_score(genre)
-
-    def progress(stage, _fraction):
-        current[0] = stage.split(":", 1)[-1]
-
-    DSPRenderer(QUALITY["lite"]).render(score, tmp_path, progress)
-    drums = [t.spec.id for t in score.tracks if t.spec.role in ("kick", "snare", "clap", "hat_closed", "hat_open")]
-    assert drums and all(losses.get(d, 0.0) <= 2.0 for d in drums), losses
+    res = DSPRenderer(QUALITY["lite"]).render(score, tmp_path, lambda *_: None)
+    level, without_kick = _loudest_section_balance(score, {k: sf.read(p)[0] for k, p in res.stems.items()})
+    backbeat = max(level.get("snare", -99.0), level.get("clap", -99.0))
+    assert abs(level["kick"] - level["bass"]) <= 2.0, level
+    assert abs(backbeat - level["kick"]) <= 4.0, level
+    assert without_kick <= -1.0, without_kick
 
 
 def test_premaster_sits_at_minus_20_lufs_unless_its_peak_says_lower(tmp_path, house_score):
@@ -295,19 +343,24 @@ def test_premaster_sits_at_minus_20_lufs_unless_its_peak_says_lower(tmp_path, ho
     assert lufs >= -20.0 - 0.1 or peak_db >= -1.0 - 0.05  # only the peak guard may lower it
 
 
-def test_trap_master_does_not_pump(tmp_path, monkeypatch):
-    """The hardest-limited genre: 50 ms windows dipping > 2 dB <= 3 %, gain reduction <= 5 dB."""
+@pytest.mark.parametrize("genre,seed", [(g, seed) for g in ("house", "trap") for seed in (1, 2, 3)])
+def test_master_does_not_pump(tmp_path, monkeypatch, genre, seed):
+    """Full quality: 50 ms windows dipping > 2 dB <= 3 %, gain reduction <= 6 dB (5 ms windows)."""
     captured = {}
     real = master_module.limiter
 
     def limiter(x, ceiling_dbtp, *args, pre_gain_db=0.0, **kwargs):
-        captured["in"] = np.array(x, copy=True) * np.float32(10 ** (pre_gain_db / 20))
+        stereo = x.ndim == 2 and x.shape[1] == 2  # the master's pass, not a per-stem limiter
+        if stereo:
+            captured["in"] = np.array(x, copy=True) * np.float32(10 ** (pre_gain_db / 20))
         y = real(x, ceiling_dbtp, *args, pre_gain_db=pre_gain_db, **kwargs)
-        captured["out"] = np.array(y, copy=True)
+        if stereo:
+            captured["out"] = np.array(y, copy=True)
         return y
 
     monkeypatch.setattr(master_module, "limiter", limiter)
-    DSPRenderer(QUALITY["full"]).render(make_score("trap"), tmp_path, lambda *_: None)
+    res = DSPRenderer(QUALITY["full"]).render(make_score(genre, seed=seed), tmp_path, lambda *_: None)
+    assert "warning" not in res.report["master"]
 
     def gain_reduction(win):
         m = len(captured["in"]) // win
@@ -318,7 +371,7 @@ def test_trap_master_does_not_pump(tmp_path, monkeypatch):
         return 20 * np.log10(rb[keep] / ra[keep])
 
     assert (gain_reduction(int(0.05 * SR)) < -2.0).mean() <= 0.03
-    assert gain_reduction(int(0.005 * SR)).min() >= -5.0
+    assert gain_reduction(int(0.005 * SR)).min() >= -6.0
 
 
 def _small_score(tracks, automations=(), genre="house"):

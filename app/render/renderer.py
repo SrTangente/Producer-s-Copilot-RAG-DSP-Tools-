@@ -7,8 +7,8 @@ the stereo ``mix`` with a constant-power pan and into the mono reverb and delay 
 buses, and frees it before the next track. Only one stem is ever alive. The kick goes
 first so its ``duck_envelope`` can sidechain the tracks whose preset asks for it.
 
-Gain staging: every stem is normalised to its role's level (``ROLE_CHAIN``, RMS over
-its active part), then ``TrackSpec.gain_db`` is added, and the summed mix is set to
+Gain staging: every stem is set to its role's loudness (``ROLE_CHAIN``, gated
+LUFS), then ``TrackSpec.gain_db`` is added, and the summed mix is set to
 ``PREMASTER_LUFS`` integrated (BS.1770, gated) before the master, which brings it to
 the genre's loudness target. Only a -1 dBFS sample-peak guard may set it lower.
 """
@@ -32,7 +32,7 @@ from app.composer.score import BEATS_PER_BAR, Score, ScoreTrack
 from app.dsp import SR
 from app.dsp.core import biquad
 from app.dsp.effects import compressor, delay, duck_envelope, fdn_reverb, saturate
-from app.dsp.master import _SILENCE_LUFS, master, measure
+from app.dsp.master import _SILENCE_LUFS, limiter, master, measure
 from app.dsp.presets import PRESET_META, PRESETS
 from app.render.quality import Quality
 
@@ -41,18 +41,18 @@ Band = tuple[str, float, float, float]  # (kind, f0_hz, gain_db, q), see ``biqua
 
 @dataclass(frozen=True)
 class RoleChain:
-    """Insert chain and sends of one role.
+    """Insert chain, level and sends of one role.
 
-    ``level_db`` is the stem's RMS (dBFS, over its active part) before
-    ``TrackSpec.gain_db`` and ``STEM_TRIM_DB``; the levels are relative to each other.
-    ``comp`` is ``(threshold above level_db, ratio, attack_ms, release_ms)``.
-    ``peak_db`` (drums) stages the finished stem by its sample peak instead of its
-    RMS: a hit's 100 ms RMS says little about its peak (a snare's noise spikes sit
-    ~24 dB above it, a kick's ~17), and the peaks are what the master must hold under
-    its ceiling. Drums are never clipped. ``crest_db`` (None: off) soft-clips tonal
-    peaks more than that above the stem's RMS. Sends are absolute linear amounts (0-1) into the reverb and delay
-    buses, post-fader; a ``reverb_send`` automation replaces ``reverb_send`` (see
-    ``automation_curve``).
+    ``level_db`` is where the finished stem sits: its gated integrated loudness
+    (BS.1770, LUFS, which skips the silent parts) before ``TrackSpec.gain_db`` and
+    ``STEM_TRIM_DB``. The raw stem is first set to that RMS so the compressor's
+    threshold, ``comp = (threshold above level_db, ratio, attack_ms, release_ms)``,
+    means the same for every preset. ``limit_db`` is how far a gain-based look-ahead
+    peak limiter (``_limit_peaks``) takes the stem's highest peaks down, so hits and
+    plucked attacks keep their shape while leaving the master less to limit; nothing
+    is waveshaped except a preset's own ``saturation_db``. Sends are absolute linear
+    amounts (0-1) into the reverb and delay buses, post-fader; a ``reverb_send``
+    automation replaces ``reverb_send`` (see ``automation_curve``).
     """
 
     level_db: float
@@ -60,28 +60,27 @@ class RoleChain:
     comp: tuple[float, float, float, float] | None
     reverb_send: float
     delay_send: float
-    crest_db: float | None = None
-    peak_db: float | None = None
+    limit_db: float = 0.0
 
 
+# Levels are gated loudness (LUFS) before gain_db and the trim. Drums and the parts with
+# sharp attacks have no compressor: its 10 ms RMS detector lets the attack through and
+# squashes the body, which raises the peak-to-loudness ratio the master has to limit.
 ROLE_CHAIN: dict[str, RoleChain] = {
-    "kick": RoleChain(-10.0, (("hp", 30.0, 0.0, 0.707), ("peak", 350.0, -3.0, 1.2), ("peak", 4000.0, 2.0, 1.0)),
-                      (2.0, 3.0, 10.0, 80.0), 0.0, 0.0, peak_db=1.0),
-    "bass": RoleChain(-12.0, (("hp", 35.0, 0.0, 0.707), ("peak", 250.0, -2.0, 1.0)),
-                      (0.0, 4.0, 10.0, 120.0), 0.0, 0.0, 15.0),
-    "snare": RoleChain(-13.0, (("hp", 100.0, 0.0, 0.707), ("peak", 200.0, 1.5, 1.0)),
-                       (2.0, 3.0, 5.0, 100.0), 0.15, 0.0, peak_db=1.0),
-    "clap": RoleChain(-14.0, (("hp", 200.0, 0.0, 0.707),), (2.0, 3.0, 5.0, 100.0), 0.2, 0.05, peak_db=-1.0),
-    "hat_closed": RoleChain(-17.0, (("hp", 500.0, 0.0, 0.707),), None, 0.05, 0.0, peak_db=4.0),
-    "hat_open": RoleChain(-16.0, (("hp", 400.0, 0.0, 0.707),), None, 0.1, 0.0, peak_db=4.0),
-    "pad": RoleChain(-9.0, (("hp", 150.0, 0.0, 0.707), ("peak", 400.0, -2.0, 1.0)),
-                     (0.0, 2.0, 30.0, 250.0), 0.35, 0.0, 15.0),
-    "keys": RoleChain(-13.0, (("hp", 120.0, 0.0, 0.707),), (0.0, 2.5, 15.0, 200.0), 0.25, 0.1, 15.0),
-    "lead": RoleChain(-11.0, (("hp", 200.0, 0.0, 0.707), ("peak", 3000.0, 1.5, 1.0)),
-                      (0.0, 3.0, 10.0, 150.0), 0.2, 0.18, 15.0),
-    "pluck": RoleChain(-14.0, (("hp", 150.0, 0.0, 0.707),), (0.0, 2.5, 5.0, 150.0), 0.2, 0.15, 14.0),
-    "texture": RoleChain(-14.0, (("hp", 200.0, 0.0, 0.707),), None, 0.1, 0.0, 20.0),
-    "fx": RoleChain(-18.0, (("hp", 150.0, 0.0, 0.707),), None, 0.3, 0.1, 15.0),
+    "kick": RoleChain(-11.0, (("hp", 30.0, 0.0, 0.707), ("peak", 350.0, -3.0, 1.2), ("peak", 4000.0, 2.0, 1.0)),
+                      None, 0.0, 0.0, 6.0),
+    "bass": RoleChain(-12.0, (("hp", 35.0, 0.0, 0.707), ("peak", 250.0, -2.0, 1.0)), None, 0.0, 0.0, 6.0),
+    "snare": RoleChain(-14.5, (("hp", 100.0, 0.0, 0.707), ("peak", 200.0, 1.5, 1.0)), None, 0.15, 0.0, 6.0),
+    "clap": RoleChain(-14.0, (("hp", 200.0, 0.0, 0.707),), None, 0.2, 0.05, 6.0),
+    "hat_closed": RoleChain(-25.0, (("hp", 500.0, 0.0, 0.707),), None, 0.05, 0.0, 6.0),
+    "hat_open": RoleChain(-24.0, (("hp", 400.0, 0.0, 0.707),), None, 0.1, 0.0, 6.0),
+    "pad": RoleChain(-10.0, (("hp", 150.0, 0.0, 0.707), ("peak", 400.0, -2.0, 1.0)),
+                     (0.0, 2.0, 30.0, 250.0), 0.35, 0.0, 2.0),
+    "keys": RoleChain(-13.0, (("hp", 120.0, 0.0, 0.707),), None, 0.25, 0.1, 4.0),
+    "lead": RoleChain(-11.0, (("hp", 200.0, 0.0, 0.707), ("peak", 3000.0, 1.5, 1.0)), None, 0.2, 0.18, 6.0),
+    "pluck": RoleChain(-14.0, (("hp", 150.0, 0.0, 0.707),), None, 0.2, 0.15, 4.0),
+    "texture": RoleChain(-14.0, (("hp", 200.0, 0.0, 0.707),), None, 0.1, 0.0, 6.0),
+    "fx": RoleChain(-18.0, (("hp", 150.0, 0.0, 0.707),), None, 0.3, 0.1, 3.0),
 }
 _DEFAULT_CHAIN = ROLE_CHAIN["keys"]
 
@@ -111,6 +110,8 @@ STEM_TRIM_DB = -12.0  # every stem sits this far below its role level, so the su
 PREMASTER_LUFS = -20.0  # the summed mix is set to this integrated loudness before the master...
 MIX_PEAK_DB = -1.0  # ...unless that would put its sample peak above this (the premaster is 16 bit)
 _SATURATION_MIX = 0.6
+_STEM_LOOKAHEAD_MS = 3.0  # per-stem peak limiter (see ``_limit_peaks``)
+_STEM_RELEASE_MS = 40.0
 _SATURATION_PEAK = 10.0 ** (-3.0 / 20.0)  # stems are saturated with their peak here (<= ~2 dB of squash)
 _DUCK_STEP = 64  # the duck envelope is kept as its minimum over every 64 samples
 _REVERB = {"predelay_ms": 20.0, "damping": 0.45, "size": 1.0}
@@ -273,13 +274,24 @@ def _saturate_in_place(x: np.ndarray, drive_db: float) -> None:
         x[lo:lo + _BLOCK] = saturate(x[lo:lo + _BLOCK], drive_db, _SATURATION_MIX)
 
 
-def _soft_clip_in_place(x: np.ndarray, threshold: float) -> None:
-    """``threshold * tanh(x / threshold)``: transparent well below it, never above it."""
-    for lo in range(0, len(x), _BLOCK):
-        seg = x[lo:lo + _BLOCK]
-        seg /= np.float32(threshold)
-        np.tanh(seg, out=seg)
-        seg *= np.float32(threshold)
+def _limit_peaks(x: np.ndarray, cut_db: float) -> None:
+    """Take a mono stem's highest peaks ``cut_db`` down with the master's look-ahead
+    limiter (sample-peak detection, 3 ms look-ahead, 40 ms release), in place.
+
+    The limiter only moves a smooth gain, so a hit keeps its waveform (no clipping);
+    the safety clip it ends with sits above its detection ceiling and does not act.
+    """
+    peak = _peak(x)
+    if cut_db <= 0 or peak <= 0:
+        return
+    column = x.reshape(-1, 1)
+    limiter(column, _db(peak) - cut_db, lookahead_ms=_STEM_LOOKAHEAD_MS, release_ms=_STEM_RELEASE_MS,
+            oversample=1, out=column)
+
+
+def _loudness(x: np.ndarray) -> float:
+    """Gated integrated loudness (LUFS) of a mono stem: the level of its active part."""
+    return measure(x.reshape(-1, 1), detailed=False)["lufs_i"]
 
 
 def _peak(x: np.ndarray) -> float:
@@ -438,14 +450,12 @@ class DSPRenderer:
             compressor(x, chain.level_db + above, ratio, attack, release, out=x)
         if meta.saturation_db > 0:
             _saturate_in_place(x, meta.saturation_db)
-        if chain.crest_db is not None:
-            _soft_clip_in_place(x, active_rms(x) * 10.0 ** (chain.crest_db / 20.0))
-        if chain.peak_db is not None:
-            x *= np.float32(10.0 ** ((chain.peak_db + spec.gain_db + STEM_TRIM_DB) / 20.0) / max(_peak(x), 1e-12))
-        else:
-            x *= np.float32(10.0 ** ((chain.level_db + spec.gain_db + STEM_TRIM_DB) / 20.0) / max(active_rms(x), 1e-12))
+        _limit_peaks(x, chain.limit_db)
         if duck is not None and meta.duck:
-            _apply_duck(x, duck)
+            _apply_duck(x, duck)  # before the level is set: a ducked part still sits at its level
+        loudness = _loudness(x)
+        if loudness > _SILENCE_LUFS:
+            x *= np.float32(10.0 ** ((chain.level_db + spec.gain_db + STEM_TRIM_DB - loudness) / 20.0))
         return x
 
     def render(self, score: Score, out_dir: Path, progress: Callable[[str, float], None]) -> RenderResult:
