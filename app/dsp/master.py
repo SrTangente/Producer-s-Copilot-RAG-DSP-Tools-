@@ -209,16 +209,16 @@ def measure(x_stereo: np.ndarray, detailed: bool = True) -> dict:
     return _measure_blocks([x_stereo], detailed)
 
 
-def _bus_chain(x: np.ndarray) -> np.ndarray:
+def _bus_chain(x: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
     """Bus EQ then compression into one new float32 buffer.
 
     The EQ filters block by block in float64 (biquad state carried across blocks,
     which matters for the low-frequency high-pass) and stores float32; the
-    compressor then works in place.
+    compressor then works in place. ``out`` reuses a buffer of the same shape.
     """
     sos = np.vstack([biquad(kind, f0, gain_db, q) for kind, f0, gain_db, q in _BUS_EQ])
     zi = np.zeros((len(sos), 2, x.shape[1]))
-    bus = np.empty_like(x)
+    bus = np.empty_like(x) if out is None else out
     for lo in range(0, len(x), _METER_BLOCK):
         filtered, zi = sosfilt(sos, x[lo:lo + _METER_BLOCK], axis=0, zi=zi)
         bus[lo:lo + _METER_BLOCK] = filtered
@@ -230,10 +230,16 @@ def master(x_stereo: np.ndarray, lufs_target: float, ceiling_dbtp: float, oversa
 
     Returns ``(audio, report)`` with ``report`` holding ``before`` and ``after``
     (``measure`` of the input and the output), the total ``gain_db`` applied ahead
-    of the limiter and the number of ``iterations``. Up to 4 iterations; each
-    adds the remaining loudness error to the gain and stops once the error is
-    within 0.3 LU and the true peak is at or under the ceiling. If it cannot get
-    within 0.5 LU, the best attempt is returned with a ``warning`` in the report.
+    of the limiter and the number of search ``iterations``.
+
+    The search (up to 4 iterations) adds the remaining loudness error to the gain
+    and stops within 0.3 LU; it limits with sample-peak detection (``oversample=1``)
+    because integrated loudness hardly depends on the detector and the oversampled
+    pass is the expensive one. Then one in-place pass with the requested
+    ``oversample`` makes the output, which is measured with the true-peak meter. If
+    that misses 0.5 LU or the ceiling, the bus is rebuilt and limited once more with
+    the gain corrected by the measured error. If it is still off, the report gets a
+    ``warning`` and the audio is returned as it is.
     """
     x = np.ascontiguousarray(x_stereo, dtype=np.float32)
     before = measure(x)
@@ -242,27 +248,35 @@ def master(x_stereo: np.ndarray, lufs_target: float, ceiling_dbtp: float, oversa
                           "warning": "The mix is silent, so there is no loudness to target."}
     bus = _bus_chain(x)
     lufs = measure(bus, detailed=False)["lufs_i"]
-    gain_db = 0.0
-    best = (0.0, float("inf"), False)  # (gain_db, error, within ceiling) of the best attempt
+    gain_db, best = 0.0, (0.0, float("inf"))  # best = (gain_db, abs error) of the search
     iterations = 0
     for iterations in range(1, _MAX_ITERATIONS + 1):
-        gain_db = float(np.clip(gain_db + lufs_target - lufs, -_MAX_GAIN_DB, _MAX_GAIN_DB))
+        gain_db = _clamp_gain(gain_db + lufs_target - lufs)
         # the attempt is measured as it streams out of the limiter, never stored
-        limited = (blk for _, _, blk in _limit_blocks(
-            bus, ceiling_dbtp, 5.0, 80.0, oversample, _BLOCK_S, gain_db))
-        levels = _measure_blocks(limited, False)
-        lufs = levels["lufs_i"]
-        error = lufs - lufs_target
-        within_ceiling = levels["true_peak_dbfs"] <= ceiling_dbtp
-        if (within_ceiling, -abs(error)) > (best[2], -abs(best[1])):
-            best = (gain_db, error, within_ceiling)
-        if abs(error) <= _LOUDNESS_TOLERANCE and within_ceiling:
+        limited = (blk for _, _, blk in _limit_blocks(bus, ceiling_dbtp, 5.0, 80.0, 1, _BLOCK_S, gain_db))
+        lufs = _measure_blocks(limited, False)["lufs_i"]
+        if abs(lufs - lufs_target) < best[1]:
+            best = (gain_db, abs(lufs - lufs_target))
+        if abs(lufs - lufs_target) <= _LOUDNESS_TOLERANCE:
             break
-    gain_db, error, within_ceiling = best
-    y = limiter(bus, ceiling_dbtp, oversample=oversample, pre_gain_db=gain_db, out=bus)  # in place
-    report = {"before": before, "after": measure(y), "gain_db": gain_db, "iterations": iterations}
-    if abs(error) > _PROMISED_TOLERANCE or not within_ceiling:
+    gain_db = best[0]
+    for attempt in range(2):
+        y = limiter(bus, ceiling_dbtp, oversample=oversample, pre_gain_db=gain_db, out=bus)  # in place
+        after = measure(y)
+        error = after["lufs_i"] - lufs_target
+        overshoot = after["true_peak_dbfs"] - ceiling_dbtp
+        if abs(error) <= _PROMISED_TOLERANCE and overshoot <= 0:
+            break
+        if attempt == 0:  # one corrective pass from a rebuilt bus
+            gain_db = _clamp_gain(gain_db - error - max(overshoot, 0.0))
+            bus = _bus_chain(x, out=bus)
+    report = {"before": before, "after": after, "gain_db": gain_db, "iterations": iterations}
+    if abs(error) > _PROMISED_TOLERANCE or overshoot > 0:
         report["warning"] = (
             f"Could not reach {lufs_target:g} LUFS within 0.5 LU under a {ceiling_dbtp:g} dBTP ceiling; "
-            f"the master reads {report['after']['lufs_i']:.1f} LUFS.")
+            f"the master reads {after['lufs_i']:.1f} LUFS.")
     return y, report
+
+
+def _clamp_gain(gain_db: float) -> float:
+    return float(np.clip(gain_db, -_MAX_GAIN_DB, _MAX_GAIN_DB))

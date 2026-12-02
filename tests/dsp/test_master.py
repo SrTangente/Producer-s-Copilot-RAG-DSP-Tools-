@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from app.dsp import SR
+from app.dsp import master as master_module
 from app.dsp.master import limiter, master, measure
 from tests.conftest import drum_loop
 
@@ -87,6 +88,15 @@ def test_master_memory_stays_near_one_extra_copy_of_the_input():
     tracemalloc.stop()
     assert y.shape == x.shape and y is not x
     assert peak < 1.5 * x.nbytes
+
+
+def test_normal_case_runs_one_oversampled_limiter_pass(rendered_drum_and_bass_mix, monkeypatch):
+    calls = []
+    real = master_module.limiter
+    monkeypatch.setattr(master_module, "limiter",
+                        lambda *a, **k: calls.append(k.get("oversample", 4)) or real(*a, **k))
+    master(rendered_drum_and_bass_mix, -14.0, -1.0, 4)
+    assert [c for c in calls if c > 1] == [4]
 
 
 def test_quiet_input_is_raised():
