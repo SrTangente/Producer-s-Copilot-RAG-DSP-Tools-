@@ -40,7 +40,7 @@ _RMS_WINDOW_S = 0.010
 
 
 @njit(cache=True)
-def _compressor_loop(x, det, threshold_db, ratio, attack_coef, release_coef, knee_db, makeup_db, win):
+def _compressor_loop(x, det, out, threshold_db, ratio, attack_coef, release_coef, knee_db, makeup_db, win):
     """Feed-forward compressor; the gain is smoothed in dB.
 
     ``det`` (n, k) is the detector input; its channels are RMS-averaged over
@@ -48,7 +48,6 @@ def _compressor_loop(x, det, threshold_db, ratio, attack_coef, release_coef, kne
     """
     n, nch = x.shape
     k = det.shape[1]
-    out = np.empty((n, nch), np.float32)
     ring = np.zeros((win, k))
     sums = np.zeros(k)
     pos = 0
@@ -93,6 +92,7 @@ def compressor(
     knee_db: float = 6.0,
     makeup_db: float = 0.0,
     sidechain: np.ndarray | None = None,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """RMS compressor with soft knee (mono or stereo-linked).
 
@@ -103,6 +103,9 @@ def compressor(
     and ``makeup_db`` is added after. The 10 ms detector window means about
     5-10 ms of a transient passes before the gain follows at a 5 ms attack:
     this is deliberate, it keeps the punch.
+
+    ``out`` (float32, contiguous, the shape of ``x``) receives the result; it may be
+    ``x`` itself to compress in place (each sample is read before it is written).
     """
     if ratio < 1.0:
         raise ValueError("ratio must be >= 1")
@@ -117,8 +120,9 @@ def compressor(
     attack = float(np.exp(-1.0 / max(attack_ms * 1e-3 * SR, 1.0)))
     release = float(np.exp(-1.0 / max(release_ms * 1e-3 * SR, 1.0)))
     win = max(int(_RMS_WINDOW_S * SR), 1)
-    out = _compressor_loop(x2, det, threshold_db, ratio, attack, release, max(knee_db, 1e-6), makeup_db, win)
-    return out.reshape(x.shape)
+    dest = np.empty(x2.shape, np.float32) if out is None else out.reshape(x2.shape)
+    _compressor_loop(x2, det, dest, threshold_db, ratio, attack, release, max(knee_db, 1e-6), makeup_db, win)
+    return dest.reshape(x.shape)
 
 
 # --------------------------------------------------------------------------

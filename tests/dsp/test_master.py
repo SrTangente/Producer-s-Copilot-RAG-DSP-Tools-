@@ -12,9 +12,12 @@ from tests.conftest import drum_loop
 
 @pytest.mark.parametrize("target", [-14.0, -16.0])
 def test_hits_loudness_and_ceiling(target, rendered_drum_and_bass_mix):
-    _, report = master(rendered_drum_and_bass_mix, target, -1.0, oversample=4)
+    y, report = master(rendered_drum_and_bass_mix, target, -1.0, oversample=4)
     assert report["after"]["lufs_i"] == pytest.approx(target, abs=0.5)
     assert report["after"]["true_peak_dbfs"] <= -1.0
+    again = measure(y)  # the returned audio, not just the report, meets the promise
+    assert again["lufs_i"] == pytest.approx(target, abs=0.5) and again["true_peak_dbfs"] <= -1.0
+    assert again["lufs_i"] == pytest.approx(report["after"]["lufs_i"], abs=1e-6)
     assert report["before"]["lufs_i"] != report["after"]["lufs_i"]
     assert 1 <= report["iterations"] <= 4
     assert "warning" not in report
@@ -60,6 +63,30 @@ def test_limiter_memory_is_a_small_multiple_of_the_input():
     tracemalloc.stop()
     assert y.shape == x.shape
     assert peak < 3 * x.nbytes
+
+
+def test_limiter_pre_gain_equals_scaling_the_input_first():
+    x = 0.5 * drum_loop(seconds=6.0)
+    scaled = limiter((x * np.float32(10 ** (12 / 20))).astype(np.float32), -1.0)
+    assert np.max(np.abs(limiter(x, -1.0, pre_gain_db=12.0) - scaled)) < 1e-4
+
+
+def test_limiter_in_place_equals_out_of_place():
+    x = 3.0 * drum_loop(seconds=12.0, bpm=130)
+    expected = limiter(x, -1.0)
+    inplace = x.copy()
+    assert limiter(inplace, -1.0, out=inplace) is inplace
+    assert np.max(np.abs(inplace - expected)) < 1e-6
+
+
+def test_master_memory_stays_near_one_extra_copy_of_the_input():
+    x = np.tile(drum_loop(seconds=10.0) * 0.5, (6, 1))  # 60 s stereo float32
+    tracemalloc.start()
+    y, _ = master(x, -14.0, -1.0, 4)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert y.shape == x.shape and y is not x
+    assert peak < 1.5 * x.nbytes
 
 
 def test_quiet_input_is_raised():

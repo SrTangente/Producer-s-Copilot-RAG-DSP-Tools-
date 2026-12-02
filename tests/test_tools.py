@@ -52,6 +52,9 @@ def test_short_term_loudness_is_one_value_per_second_and_follows_level():
     values = meter.short_term()
     assert len(values) == 8 and values[-1] - values[0] == pytest.approx(20, abs=1)
     assert LoudnessMeter(sr, 1).short_term() == []
+    quiet_start = LoudnessMeter(sr, 1)
+    quiet_start.add(np.concatenate([np.zeros(4 * sr), tone_[:6 * sr]])[:, None])
+    assert quiet_start.short_term()[0] == -70.0  # silence reads at the floor, not -inf
 
 
 def test_loudness_range_reflects_level_changes():

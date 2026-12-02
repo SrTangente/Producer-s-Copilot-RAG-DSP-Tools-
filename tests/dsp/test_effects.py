@@ -182,3 +182,12 @@ def test_reverb_line_lengths_stay_prime_and_distinct_when_scaled():
     for size in (0.5, 0.83, 1.0, 1.7):
         lengths = _line_lengths(8, size)
         assert len(set(lengths.tolist())) == 8 and all(_is_prime(int(v)) for v in lengths)
+
+
+def test_compressor_in_place_matches_out_of_place():
+    x = np.concatenate([0.05 * osc("sine", 200, SR), 0.8 * osc("sine", 200, SR)])
+    x = np.stack([x, 0.5 * x], axis=1)
+    expected = compressor(x, threshold_db=-20, ratio=4, attack_ms=5, release_ms=100)
+    inplace = x.copy()
+    assert compressor(inplace, threshold_db=-20, ratio=4, attack_ms=5, release_ms=100, out=inplace) is not None
+    assert np.array_equal(inplace, expected)
