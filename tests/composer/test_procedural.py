@@ -79,6 +79,12 @@ def test_full_song_per_genre(genre):
     assert validate_score(score)[1] == []  # nothing needed fixing
 
 
+
+def test_score_carries_its_genre():
+    b = merge_parts([BriefPart({"genre": "ambient"}, "text")], 60, seed=3)
+    score = expand_plan(plan_procedural(b), b)
+    assert score.genre == "ambient" and score.to_dict()["genre"] == "ambient"
+
 def test_deterministic():
     b = merge_parts([], 90, seed=11)
     assert expand_plan(plan_procedural(b), b).to_dict() == expand_plan(plan_procedural(b), b).to_dict()

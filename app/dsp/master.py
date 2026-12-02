@@ -23,6 +23,7 @@ _PEAK_CHUNK = 1 << 14  # samples oversampled at a time inside a block
 _SAFETY_DB = 0.1  # the sample-domain safety clip sits this far below the ceiling
 _DETECT_MARGIN_DB = 0.2  # detector headroom: the 4x estimate plus the clip alone read up to ~0.03 dB over on the meter
 _MAX_ITERATIONS = 4
+_RETRY_MARGIN_DB = 0.1  # extra ceiling cut on the corrective pass, beyond the measured overshoot
 _LOUDNESS_TOLERANCE = 0.3  # LU; the loop stops here (the product promises +-0.5)
 _PROMISED_TOLERANCE = 0.5
 _MAX_GAIN_DB = 60.0
@@ -238,8 +239,11 @@ def master(x_stereo: np.ndarray, lufs_target: float, ceiling_dbtp: float, oversa
     pass is the expensive one. Then one in-place pass with the requested
     ``oversample`` makes the output, which is measured with the true-peak meter. If
     that misses 0.5 LU or the ceiling, the bus is rebuilt and limited once more with
-    the gain corrected by the measured error. If it is still off, the report gets a
-    ``warning`` and the audio is returned as it is.
+    the gain corrected by the measured error and, if the true peak went over, the
+    limiter's ceiling lowered by the overshoot plus 0.1 dB (a coarse ``oversample``,
+    such as the lite profile's 2, under-reads some inter-sample peaks) and the gain
+    raised by as much, which a limited signal loses at the lower ceiling. If it is still
+    off, the report gets a ``warning`` and the audio is returned as it is.
     """
     x = np.ascontiguousarray(x_stereo, dtype=np.float32)
     before = measure(x)
@@ -259,16 +263,18 @@ def master(x_stereo: np.ndarray, lufs_target: float, ceiling_dbtp: float, oversa
             best = (gain_db, abs(lufs - lufs_target))
         if abs(lufs - lufs_target) <= _LOUDNESS_TOLERANCE:
             break
-    gain_db = best[0]
+    gain_db, limit_ceiling = best[0], ceiling_dbtp
     for attempt in range(2):
-        y = limiter(bus, ceiling_dbtp, oversample=oversample, pre_gain_db=gain_db, out=bus)  # in place
+        y = limiter(bus, limit_ceiling, oversample=oversample, pre_gain_db=gain_db, out=bus)  # in place
         after = measure(y)
         error = after["lufs_i"] - lufs_target
         overshoot = after["true_peak_dbfs"] - ceiling_dbtp
         if abs(error) <= _PROMISED_TOLERANCE and overshoot <= 0:
             break
         if attempt == 0:  # one corrective pass from a rebuilt bus
-            gain_db = _clamp_gain(gain_db - error - max(overshoot, 0.0))
+            cut = overshoot + _RETRY_MARGIN_DB if overshoot > 0 else 0.0
+            limit_ceiling -= cut
+            gain_db = _clamp_gain(gain_db - error + cut)  # a lower ceiling also lowers a limited signal's loudness
             bus = _bus_chain(x, out=bus)
     report = {"before": before, "after": after, "gain_db": gain_db, "iterations": iterations}
     if abs(error) > _PROMISED_TOLERANCE or overshoot > 0:

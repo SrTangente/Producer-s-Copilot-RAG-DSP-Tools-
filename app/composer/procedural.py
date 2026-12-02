@@ -359,4 +359,4 @@ def expand_plan(plan: SongPlan, brief: SongBrief) -> Score:
         melody = _melody(plan, brief, spans, ctx, spec) if melodic and spans else None
         tracks.append(ScoreTrack(spec, _track_notes(spec, spans, ctx, melody, has_lead)))
     return Score(brief.bpm, brief.key, sections, tracks, list(plan.automations),
-                 list(plan.reasons), start)
+                 list(plan.reasons), start, genre=brief.genre)

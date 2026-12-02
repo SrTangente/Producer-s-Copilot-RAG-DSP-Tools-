@@ -153,7 +153,11 @@ class ScoreTrack:
 
 @dataclass
 class Score:
-    """The full composition: sections, notes per track, automation, rationale."""
+    """The full composition: sections, notes per track, automation, rationale.
+
+    ``genre`` (a ``GENRES`` id, or None when unknown) tells the renderer which
+    loudness target and effects the song wants.
+    """
 
     bpm: float
     key: Key
@@ -162,12 +166,14 @@ class Score:
     automations: list[Automation]
     reasons: list[Reason]
     total_beats: float
+    genre: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-friendly dict; the key becomes a string like "A minor"."""
         plan = SongPlan(self.sections, [t.spec for t in self.tracks], None,
                         self.automations, self.reasons).to_dict()
         return {
+            "genre": self.genre,
             "bpm": self.bpm, "key": f"{NOTE_NAMES[self.key.tonic]} {self.key.mode}",
             "total_beats": self.total_beats, "sections": plan["sections"],
             "tracks": [{**spec, "notes": [
