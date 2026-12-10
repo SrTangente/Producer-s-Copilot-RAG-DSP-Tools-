@@ -47,14 +47,13 @@ class RoleChain:
     (BS.1770, LUFS, which skips the silent parts) before ``TrackSpec.gain_db`` and
     ``STEM_TRIM_DB``. The raw stem is first set to that RMS so the compressor's
     threshold, ``comp = (threshold above level_db, ratio, attack_ms, release_ms)``,
-    means the same for every preset. ``limit_db`` is how far a gain-based look-ahead
-    peak limiter (``_limit_peaks``) takes the stem's loudest peak down, so hits and
-    plucked attacks keep their shape while leaving the master less to limit; nothing
-    is waveshaped except a preset's own ``saturation_db``. With ``limit_typical``
-    (the drums) it takes the *typical* hit down by that much instead, so an accent or
-    fill that stands above the rest meets the same ceiling. Tonal parts keep the
-    loudest-peak reference: clamping every note lets the 40 ms release swell the
-    decays back up, which would flatten the bass under the kick's sidechain. Sends are absolute linear
+    means the same for every preset. ``limit_db`` sets the per-stem peak limiter
+    (``_limit_peaks``): its ceiling sits that far under the stem's loudest sample peak,
+    so the loudest hit loses ``limit_db``, a hit that peaks above the ceiling is brought
+    down to it, and a hit under the ceiling keeps its level. Hits within ``limit_db``
+    of the loudest therefore end with the same peak; the closed hat's smaller cut
+    leaves its velocity accents some of their spread. The gain is smooth, so nothing
+    is waveshaped except a preset's own ``saturation_db``. Sends are absolute linear
     amounts (0-1) into the reverb and delay buses, post-fader; a ``reverb_send``
     automation replaces ``reverb_send`` (see ``automation_curve``).
     """
@@ -65,20 +64,21 @@ class RoleChain:
     reverb_send: float
     delay_send: float
     limit_db: float = 0.0
-    limit_typical: bool = False
 
 
 # Levels are gated loudness (LUFS) before gain_db and the trim. Drums and the parts with
 # sharp attacks have no compressor: its 10 ms RMS detector lets the attack through and
 # squashes the body, which raises the peak-to-loudness ratio the master has to limit.
+# The kick's +2 dB at 4 kHz is its click; the closed hat is limited 3 dB, not 6, so its
+# accents keep some peak spread, and sits 0.7 dB lower to give the master that peak back.
 ROLE_CHAIN: dict[str, RoleChain] = {
-    "kick": RoleChain(-10.85, (("hp", 30.0, 0.0, 0.707), ("peak", 100.0, 3.0, 1.0), ("peak", 350.0, -3.0, 1.2)),
-                      None, 0.0, 0.0, 6.0, True),
+    "kick": RoleChain(-10.85, (("hp", 30.0, 0.0, 0.707), ("peak", 100.0, 3.0, 1.0), ("peak", 350.0, -3.0, 1.2),
+                               ("peak", 4000.0, 2.0, 1.0)), None, 0.0, 0.0, 6.0),
     "bass": RoleChain(-12.0, (("hp", 35.0, 0.0, 0.707), ("peak", 250.0, -2.0, 1.0)), None, 0.0, 0.0, 8.0),
-    "snare": RoleChain(-14.3, (("hp", 100.0, 0.0, 0.707), ("peak", 200.0, 4.0, 1.0)), None, 0.15, 0.0, 6.0, True),
-    "clap": RoleChain(-14.25, (("hp", 200.0, 0.0, 0.707),), None, 0.2, 0.05, 6.0, True),
-    "hat_closed": RoleChain(-17.8, (("hp", 500.0, 0.0, 0.707),), None, 0.05, 0.0, 6.0, True),
-    "hat_open": RoleChain(-18.0, (("hp", 400.0, 0.0, 0.707),), None, 0.1, 0.0, 6.0, True),
+    "snare": RoleChain(-14.3, (("hp", 100.0, 0.0, 0.707), ("peak", 200.0, 4.0, 1.0)), None, 0.15, 0.0, 6.0),
+    "clap": RoleChain(-14.25, (("hp", 200.0, 0.0, 0.707),), None, 0.2, 0.05, 6.0),
+    "hat_closed": RoleChain(-18.5, (("hp", 500.0, 0.0, 0.707),), None, 0.05, 0.0, 3.0),
+    "hat_open": RoleChain(-18.0, (("hp", 400.0, 0.0, 0.707),), None, 0.1, 0.0, 6.0),
     "pad": RoleChain(-10.0, (("hp", 150.0, 0.0, 0.707), ("peak", 400.0, -2.0, 1.0)),
                      (0.0, 2.0, 30.0, 250.0), 0.35, 0.0, 2.0),
     "keys": RoleChain(-13.0, (("hp", 120.0, 0.0, 0.707),), None, 0.25, 0.1, 4.0),
@@ -117,9 +117,6 @@ MIX_PEAK_DB = -1.0  # ...unless that would put its sample peak above this (the p
 _SATURATION_MIX = 0.6
 _STEM_LOOKAHEAD_MS = 3.0  # per-stem peak limiter (see ``_limit_peaks``)
 _STEM_RELEASE_MS = 40.0
-_PEAK_WINDOW_S = 0.05  # see ``_typical_peak``
-_PEAK_RANGE_DB = 20.0
-_PEAK_PERCENTILE = 50.0
 _SATURATION_PEAK = 10.0 ** (-3.0 / 20.0)  # stems are saturated with their peak here (<= ~2 dB of squash)
 _DUCK_STEP = 64  # the duck envelope is kept as its minimum over every 64 samples
 _REVERB = {"predelay_ms": 20.0, "damping": 0.45, "size": 1.0}
@@ -282,34 +279,22 @@ def _saturate_in_place(x: np.ndarray, drive_db: float) -> None:
         x[lo:lo + _BLOCK] = saturate(x[lo:lo + _BLOCK], drive_db, _SATURATION_MIX)
 
 
-def _typical_peak(x: np.ndarray) -> float:
-    """The level of a stem's typical loud event: the median of its 50 ms window peaks,
-    over the windows within 20 dB of the loudest one (0 for silence)."""
-    size = int(_PEAK_WINDOW_S * SR)
-    count = len(x) // size
-    if count == 0:
-        return _peak(x)
-    peaks = np.abs(x[:count * size]).reshape(count, size).max(axis=1)
-    loud = peaks[peaks >= peaks.max() * 10.0 ** (-_PEAK_RANGE_DB / 20.0)]
-    return float(np.percentile(loud, _PEAK_PERCENTILE)) if loud.size else 0.0
+def _limit_peaks(x: np.ndarray, cut_db: float) -> None:
+    """Limit a mono stem, in place, to a ceiling ``cut_db`` under its loudest sample peak,
+    with the master's look-ahead limiter (sample-peak detection, 3 ms look-ahead, 40 ms
+    release).
 
-
-def _limit_peaks(x: np.ndarray, cut_db: float, typical: bool = False) -> None:
-    """Take a stem's peaks ``cut_db`` down with the master's look-ahead limiter
-    (sample-peak detection, 3 ms look-ahead, 40 ms release), in place.
-
-    The ceiling sits ``cut_db`` under the stem's loudest peak or, with ``typical``,
-    under its typical loud event (``_typical_peak``): then every hit loses about that
-    much and the rare accent or fill that stands above the rest is brought to the
-    same ceiling instead of setting it. The limiter only
-    moves a smooth gain, so a hit keeps its waveform (no clipping); the safety clip it
-    ends with sits above its detection ceiling and does not act.
+    Every hit that peaks above the ceiling is turned down to it (the loudest by
+    ``cut_db``, quieter ones by less), so those hits end with the same peak; hits under
+    the ceiling keep their level apart from what is left of a release from just before.
+    The limiter only moves a smooth gain, so a hit keeps its waveform (no clipping); the
+    safety clip it ends with sits above its detection ceiling and does not act.
     """
-    reference = _typical_peak(x) if typical else _peak(x)
-    if cut_db <= 0 or reference <= 0:
+    peak = _peak(x)
+    if cut_db <= 0 or peak <= 0:
         return
     column = x.reshape(-1, 1)
-    limiter(column, _db(reference) - cut_db, lookahead_ms=_STEM_LOOKAHEAD_MS, release_ms=_STEM_RELEASE_MS,
+    limiter(column, _db(peak) - cut_db, lookahead_ms=_STEM_LOOKAHEAD_MS, release_ms=_STEM_RELEASE_MS,
             oversample=1, out=column)
 
 
@@ -474,7 +459,7 @@ class DSPRenderer:
             compressor(x, chain.level_db + above, ratio, attack, release, out=x)
         if meta.saturation_db > 0:
             _saturate_in_place(x, meta.saturation_db)
-        _limit_peaks(x, chain.limit_db, chain.limit_typical)
+        _limit_peaks(x, chain.limit_db)
         if duck is not None and meta.duck:
             _apply_duck(x, duck)  # before the level is set: a ducked part still sits at its level
         loudness = _loudness(x)

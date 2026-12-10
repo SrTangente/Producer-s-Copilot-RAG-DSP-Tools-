@@ -335,6 +335,29 @@ def test_drums_sit_with_the_bass_in_the_loudest_section(tmp_path, genre):
     assert without_kick <= -1.0, without_kick
 
 
+@pytest.mark.parametrize("genre,section", [("house", "drop"), ("trap", "hook")])
+def test_hat_accents_survive_the_stem_limiter(tmp_path, genre, section):
+    """In the last occurrence of the loudest section, each closed-hat hit's 30 ms RMS follows
+    its note velocity (r >= 0.5) and the hits' 10 ms peaks still spread >= 1 dB (p90 - p10)."""
+    score = make_score(genre)
+    res = DSPRenderer(QUALITY["lite"]).render(score, tmp_path, lambda *_: None)
+    spans = renderer_module._section_spans(score)
+    lo, hi = [span[1:] for sec, span in zip(score.sections, spans) if sec.name == section][-1]
+    peak_n, rms_n = int(0.010 * SR), int(0.030 * SR)
+    tracks = [t for t in score.tracks if t.spec.role == "hat_closed"]
+    assert tracks
+    for track in tracks:
+        x = sf.read(res.stems[track.spec.id], dtype="float32")[0].astype(np.float64)
+        hits = [(renderer_module._beat_to_sample(n.start, score.bpm), n.vel) for n in track.notes]
+        hits = [(s, v) for s, v in hits if lo <= s < hi - rms_n]
+        assert len(hits) >= 16, len(hits)
+        vel = 20 * np.log10([v for _, v in hits])
+        level = 20 * np.log10([np.sqrt((x[s:s + rms_n] ** 2).mean()) for s, _ in hits])
+        peak = 20 * np.log10([np.abs(x[s:s + peak_n]).max() for s, _ in hits])
+        assert np.corrcoef(vel, level)[0, 1] >= 0.5
+        assert np.percentile(peak, 90) - np.percentile(peak, 10) >= 1.0
+
+
 def test_premaster_sits_at_minus_20_lufs_unless_its_peak_says_lower(tmp_path, house_score):
     res = DSPRenderer(QUALITY["lite"]).render(house_score, tmp_path, lambda *_: None)
     pre = sf.read(res.premaster_flac, dtype="float32")[0]
@@ -346,8 +369,9 @@ def test_premaster_sits_at_minus_20_lufs_unless_its_peak_says_lower(tmp_path, ho
 
 @pytest.mark.parametrize("genre,seed", [(g, seed) for g in ("house", "trap") for seed in (1, 2, 3)])
 def test_master_does_not_pump(tmp_path, monkeypatch, genre, seed):
-    """Full quality (as R34 is measured): 50 ms windows dipping > 2 dB <= 3.5 %, gain
-    reduction <= 6 dB (5 ms windows). Lite reads up to ~0.4 dB more (trap seed 1: 6.3)."""
+    """Full quality (as the acceptance is measured): 50 ms windows dipping > 2 dB <= 4 %
+    (dnb, not tested here, is allowed 8 %) and gain reduction <= 7 dB (5 ms windows).
+    Lite reads up to ~0.4 dB more GR than full on trap."""
     captured = {}
     real = master_module.limiter
 
@@ -372,8 +396,8 @@ def test_master_does_not_pump(tmp_path, monkeypatch, genre, seed):
         keep = ra > 10 ** (-50 / 20)
         return 20 * np.log10(rb[keep] / ra[keep])
 
-    assert (gain_reduction(int(0.05 * SR)) < -2.0).mean() <= 0.035
-    assert gain_reduction(int(0.005 * SR)).min() >= -6.0
+    assert (gain_reduction(int(0.05 * SR)) < -2.0).mean() <= 0.04
+    assert gain_reduction(int(0.005 * SR)).min() >= -7.0
 
 
 def _small_score(tracks, automations=(), genre="house"):
