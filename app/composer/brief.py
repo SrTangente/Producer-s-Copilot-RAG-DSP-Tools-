@@ -15,7 +15,11 @@ MIN_DURATION_S, MAX_DURATION_S = 60, 180
 
 @dataclass
 class BriefPart:
-    """Fields suggested by one input source."""
+    """Fields suggested by one input source.
+
+    Besides the SongBrief fields, a part may carry `key_mode` ("major"/"minor"): a mode
+    without a tonic, used only when no part supplies a full `key`.
+    """
 
     fields: dict[str, Any]
     source: str
@@ -125,6 +129,18 @@ def _as_key(value: Any) -> Key | None:
         return None
 
 
+def _key_from_mode(parts: list[BriefPart], tonic: int, provenance: dict[str, str],
+                   notes: list[str]) -> Key | None:
+    """A key with the best part's mode (major/minor) and the seeded tonic, if any part has one."""
+    for source, raw in _candidates(parts, "key_mode"):
+        mode = str(raw).lower()
+        if mode in ("major", "minor"):
+            provenance["key"] = source
+            return Key(tonic, mode)
+        notes.append(f"key_mode from {source} ignored: unusable value {raw!r}")
+    return None
+
+
 def merge_parts(parts: list[BriefPart], duration_s: int, seed: int) -> SongBrief:
     """Merge brief parts (text > melody > reference > image > default) into a SongBrief."""
     rng = random.Random(seed)
@@ -162,6 +178,8 @@ def merge_parts(parts: list[BriefPart], duration_s: int, seed: int) -> SongBrief
     if bpm is None:
         bpm = float(lo + round(draws[0] * (hi - lo)))
     key = pick("key", _as_key)
+    if key is None:
+        key = _key_from_mode(parts, default_tonic, provenance, notes)
     if key is None:
         key = Key(default_tonic, genre.mode_bias)
     mood = pick("mood", lambda m: str(m) if str(m).strip() else None)

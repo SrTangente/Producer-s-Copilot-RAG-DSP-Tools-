@@ -114,6 +114,18 @@ def test_key_accepts_string_or_key_and_unparseable_is_noted():
     assert b.provenance["key"] == "default" and any("key" in n for n in b.notes)
 
 
+def test_key_mode_fills_a_missing_key_only():
+    b = merge_parts([BriefPart({"key_mode": "minor"}, "image")], 90, 4)
+    assert b.key.mode == "minor" and b.provenance["key"] == "image"
+    b2 = merge_parts([BriefPart({"key_mode": "minor"}, "image")], 90, 4)
+    assert b2.key == b.key  # tonic comes from the seeded RNG
+    full = merge_parts([BriefPart({"key_mode": "minor"}, "text"),
+                        BriefPart({"key": "C major"}, "reference")], 90, 4)
+    assert full.key == Key(0, "major") and full.provenance["key"] == "reference"
+    bad = merge_parts([BriefPart({"key_mode": "dorian"}, "text")], 90, 4)
+    assert bad.provenance["key"] == "default" and any("key_mode" in n for n in bad.notes)
+
+
 def test_values_are_clamped_and_unknown_genre_noted():
     b = merge_parts([BriefPart({"energy": 3, "brightness": -1, "genre": "polka"}, "text")], 90, 1)
     assert (b.energy, b.brightness) == (1.0, 0.0)

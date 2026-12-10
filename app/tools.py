@@ -353,13 +353,12 @@ def estimate_bpm(y: np.ndarray, sr: float) -> float:
     return float(refined if abs(refined - coarse) / coarse < 0.08 else coarse)
 
 
-def estimate_key(y: np.ndarray, sr: float) -> tuple[str, str, float]:
-    """Return (key_name, mode, confidence in [0, 1])."""
-    import librosa  # pylint: disable=import-outside-toplevel
+def key_from_chroma(chroma: np.ndarray) -> tuple[str, str, float]:
+    """Best Krumhansl-Schmuckler key for a 12-bin pitch-class profile.
 
-    if y.size == 0 or not np.any(y):
-        return "C", "major", 0.0
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr).mean(axis=1)
+    Returns (key_name, mode, confidence in [0, 1]).
+    """
+    chroma = np.asarray(chroma, dtype=float)
     if chroma.sum() <= 0:
         return "C", "major", 0.0
     chroma = chroma - chroma.mean()
@@ -377,6 +376,15 @@ def estimate_key(y: np.ndarray, sr: float) -> tuple[str, str, float]:
     margin = best_r - scores[1][0]
     confidence = float(np.clip(0.5 * (best_r + 1) * 0.7 + min(margin * 3, 0.3), 0.0, 1.0))
     return KEY_NAMES[best_i], best_mode, confidence
+
+
+def estimate_key(y: np.ndarray, sr: float) -> tuple[str, str, float]:
+    """Return (key_name, mode, confidence in [0, 1])."""
+    import librosa  # pylint: disable=import-outside-toplevel
+
+    if y.size == 0 or not np.any(y):
+        return "C", "major", 0.0
+    return key_from_chroma(librosa.feature.chroma_cqt(y=y, sr=sr).mean(axis=1))
 
 
 # --- Main API --------------------------------------------------------------
