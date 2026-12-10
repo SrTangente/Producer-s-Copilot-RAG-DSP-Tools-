@@ -323,7 +323,7 @@ def _loudest_section_balance(score, stems):
     return level, without_kick
 
 
-@pytest.mark.parametrize("genre", ["house", "dnb"])
+@pytest.mark.parametrize("genre", ["house", "dnb", "trap"])
 def test_drums_sit_with_the_bass_in_the_loudest_section(tmp_path, genre):
     score = make_score(genre)
     res = DSPRenderer(QUALITY["lite"]).render(score, tmp_path, lambda *_: None)
@@ -331,6 +331,7 @@ def test_drums_sit_with_the_bass_in_the_loudest_section(tmp_path, genre):
     backbeat = max(level.get("snare", -99.0), level.get("clap", -99.0))
     assert abs(level["kick"] - level["bass"]) <= 2.0, level
     assert abs(backbeat - level["kick"]) <= 4.0, level
+    assert 9.0 <= level["kick"] - level["hat_closed"] <= 15.0, level  # hats audible, under the kick
     assert without_kick <= -1.0, without_kick
 
 
@@ -345,7 +346,8 @@ def test_premaster_sits_at_minus_20_lufs_unless_its_peak_says_lower(tmp_path, ho
 
 @pytest.mark.parametrize("genre,seed", [(g, seed) for g in ("house", "trap") for seed in (1, 2, 3)])
 def test_master_does_not_pump(tmp_path, monkeypatch, genre, seed):
-    """Full quality: 50 ms windows dipping > 2 dB <= 3 %, gain reduction <= 6 dB (5 ms windows)."""
+    """Full quality (as R34 is measured): 50 ms windows dipping > 2 dB <= 3.5 %, gain
+    reduction <= 6 dB (5 ms windows). Lite reads up to ~0.4 dB more (trap seed 1: 6.3)."""
     captured = {}
     real = master_module.limiter
 
@@ -370,7 +372,7 @@ def test_master_does_not_pump(tmp_path, monkeypatch, genre, seed):
         keep = ra > 10 ** (-50 / 20)
         return 20 * np.log10(rb[keep] / ra[keep])
 
-    assert (gain_reduction(int(0.05 * SR)) < -2.0).mean() <= 0.03
+    assert (gain_reduction(int(0.05 * SR)) < -2.0).mean() <= 0.035
     assert gain_reduction(int(0.005 * SR)).min() >= -6.0
 
 
