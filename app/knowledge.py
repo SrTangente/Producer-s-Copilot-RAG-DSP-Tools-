@@ -140,7 +140,11 @@ class KnowledgeBase:
 
     def search(self, query: str, k: int = 3, genre: str | None = None) -> list[tuple[Chunk, float]]:
         """Top `k` chunks by cosine similarity (best first); with `genre`, only chunks for that
-        genre or for every genre."""
+        genre or for every genre.
+
+        Always returns `k` hits (fewer only if the collection or the filter has fewer), even
+        when the best score is near 0, so callers must apply their own score floor. The corpus
+        and the embedder are English-only: pass English queries."""
         where = None
         if genre:
             where = {"$or": [{f"genre_{genre}": True}, {"generic": True}]}
