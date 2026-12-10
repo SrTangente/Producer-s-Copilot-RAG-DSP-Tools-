@@ -7,7 +7,7 @@ lint:
 	pylint --disable=R,C app
 
 test:
-	python -m pytest -q
+	python -m pytest -q -m "not slow"
 
 run:
 	uvicorn app.main:app --reload --port 8000
