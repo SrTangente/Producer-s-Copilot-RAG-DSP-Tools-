@@ -15,6 +15,7 @@ import io
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,25 +24,27 @@ from PIL import Image, UnidentifiedImageError
 from app.composer.brief import BriefPart, SongBrief
 from app.composer.genres import GENRES
 from app.composer.procedural import target_bars
-from app.composer.score import SONG_PLAN_SCHEMA, SongPlan, validate_plan
+from app.composer.score import ROLES, SONG_PLAN_SCHEMA, SongPlan, validate_plan
 from app.dsp.preset_names import PRESET_NAMES
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "claude-opus-5-5"
 MAX_TURNS = 6  # requests per produce(); the last one must answer without tools
-REQUEST_TIMEOUT_S = 60.0  # per request; streaming makes it an inactivity timeout
+REQUEST_TIMEOUT_S = 60.0  # per request, also capped by what is left of the deadline
+PRODUCE_DEADLINE_S = 150.0  # whole produce() call, every request and retry included
+INTERPRET_DEADLINE_S = 45.0
 PRODUCE_MAX_TOKENS = 12000  # adaptive thinking + a 2-4k token plan
 INTERPRET_MAX_TOKENS = 4000
 SEARCH_RESULTS = 4
 SEARCH_FLOOR = 0.05  # KnowledgeBase.search always returns k hits, even unrelated ones
 SNIPPET_CHARS = 600
 MAX_IMAGE_SIDE = 1024
+MAX_IMAGE_PIXELS = 40_000_000
+MAX_MOOD_CHARS = 40
 _BETAS = ["server-side-fallback-2026-07-01"]
 _EPHEMERAL = {"type": "ephemeral"}
 _IMAGE_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
-_ROLES = ("bass", "pad", "keys", "lead", "pluck", "kick", "snare", "clap", "hat_closed",
-          "hat_open", "texture", "fx")
 
 
 class LLMError(RuntimeError):
@@ -61,7 +64,7 @@ chorus...): drum patterns are chosen by section name, and a repeated name repeat
 - Harmony: one roman numeral per bar, relative to the brief's key. Upper case is major, \
 lower case minor; allowed suffixes are 7, maj7, 9, sus2, sus4 and dim. Chords cycle when a \
 section has more bars than chords.
-- Sounds: tracks with an id, a role ({", ".join(_ROLES)}), a preset, pan (-1 to 1) and \
+- Sounds: tracks with an id, a role ({", ".join(ROLES)}), a preset, pan (-1 to 1) and \
 gain_db (0 for the main parts, negative for supporting ones). Each section lists the ids of \
 the tracks that play in it; build energy by adding and removing tracks.
 - Motif: an optional one- or two-bar hook as [start_beat, duration_beats, midi_pitch] in \
@@ -159,8 +162,20 @@ def _compact(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
+def _low_credit(exc: Any) -> bool:
+    """Whether the API error body says the account is out of credit (the body has no key)."""
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return False
+    return (error.get("type") == "billing_error"
+            or "credit balance" in str(error.get("message", "")).lower())
+
+
 def _error_category(sdk: Any, exc: Exception) -> str:
     """A short, secret-free name for an SDK error (most specific class first)."""
+    if isinstance(exc, sdk.APIStatusError) and _low_credit(exc):
+        return "credit balance"
     for cls, name in ((sdk.AuthenticationError, "authentication"),
                       (sdk.PermissionDeniedError, "permission"),
                       (sdk.RateLimitError, "rate limit"),
@@ -177,17 +192,25 @@ def _error_category(sdk: Any, exc: Exception) -> str:
 
 
 def _image_block(path: Path) -> dict[str, Any]:
-    """The image as a base64 block: PNG, JPEG or WebP (others become PNG), long side <= 1024."""
+    """The image as a base64 block: PNG, JPEG or WebP (others become PNG), long side <= 1024.
+
+    The size is checked from the header, before any pixel is decoded."""
     try:
         with Image.open(path) as img:
+            if img.size[0] * img.size[1] > MAX_IMAGE_PIXELS:
+                raise LLMError("image too large")
             fmt = img.format if img.format in _IMAGE_TYPES else "PNG"
+            if fmt == "JPEG":  # decode at a reduced scale straight away
+                img.draft(None, (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
             img.load()
             picture = img if fmt != "PNG" or img.mode in ("RGB", "RGBA", "L", "LA", "P") \
                 else img.convert("RGBA")
             picture.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
             buffer = io.BytesIO()
             picture.save(buffer, fmt)
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:
+    except Image.DecompressionBombError:
+        raise LLMError("image too large") from None
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ValueError("The file is not a readable image.") from exc
     return {"type": "image", "source": {
         "type": "base64", "media_type": _IMAGE_TYPES[fmt],
@@ -207,6 +230,8 @@ def _clean_part(raw: Any) -> dict[str, Any]:
         fields["instruments"] = instruments
     if "key" in fields:
         fields.pop("key_mode", None)
+    if "mood" in fields:
+        fields["mood"] = str(fields["mood"])[:MAX_MOOD_CHARS]
     return fields
 
 
@@ -248,10 +273,12 @@ def _parse_json(response: Any) -> Any:
 class ClaudeProducer:
     """Claude reading the inputs (interpret) and planning the song with tools (produce)."""
 
-    def __init__(self, api_key: str, model: str | None = None, client: Any = None):
+    def __init__(self, api_key: str, model: str | None = None, client: Any = None,
+                 clock: Any = time.monotonic):
         self._api_key = api_key
         self.model = model or os.environ.get("COPILOT_MODEL", DEFAULT_MODEL)
         self._client = client
+        self._clock = clock
 
     def __repr__(self) -> str:
         return f"ClaudeProducer(model={self.model!r})"
@@ -265,24 +292,40 @@ class ClaudeProducer:
                                                timeout=REQUEST_TIMEOUT_S, max_retries=1)
         return self._client
 
-    def _send(self, params: dict[str, Any]) -> Any:
-        """One streamed request; SDK errors become a generic LLMError with no cause attached."""
+    def _send(self, params: dict[str, Any], deadline: float) -> Any:
+        """One streamed request that must finish by `deadline` (on self._clock).
+
+        The HTTP timeout is what is left of the deadline (at most REQUEST_TIMEOUT_S), with one
+        retry only if it fits; every streamed event checks the clock, and a request still
+        streaming at the deadline is closed. SDK errors become a generic LLMError with no
+        cause attached."""
         import anthropic  # pylint: disable=import-outside-toplevel
-        category = "client error"
-        try:
-            with self._get_client().beta.messages.stream(
-                    model=self.model, betas=_BETAS, fallbacks="default", **params) as stream:
-                return stream.get_final_message()
-        except anthropic.AnthropicError as exc:
-            category = _error_category(anthropic, exc)
+        category = "timeout"
+        remaining = deadline - self._clock()
+        if remaining > 0:
+            timeout = min(REQUEST_TIMEOUT_S, remaining)
+            client = self._get_client().with_options(
+                timeout=timeout, max_retries=1 if 2 * timeout <= remaining else 0)
+            try:
+                with client.beta.messages.stream(
+                        model=self.model, betas=_BETAS, fallbacks="default", **params) as stream:
+                    for _event in stream:
+                        if self._clock() >= deadline:
+                            break  # leaving the block closes the stream
+                    else:
+                        return stream.get_final_message()
+            except anthropic.AnthropicError as exc:
+                category = _error_category(anthropic, exc)
         # Raised here, outside `except`, so the SDK exception is neither cause nor context.
         log.warning("Claude request failed: %s", category)
         raise LLMError(f"Claude request failed: {category}")
 
     # -- interpret --
 
-    def interpret(self, text: str, image_path: Path | None) -> list[BriefPart]:
+    def interpret(self, text: str, image_path: Path | None,
+                  deadline_s: float = INTERPRET_DEADLINE_S) -> list[BriefPart]:
         """Read the request text and the image in one call; one BriefPart per input given."""
+        deadline = self._clock() + deadline_s
         has_text = bool(text and text.strip())
         if not has_text and image_path is None:
             return []
@@ -297,7 +340,8 @@ class ClaudeProducer:
             "max_tokens": INTERPRET_MAX_TOKENS, "system": INTERPRET_SYSTEM,
             "messages": [{"role": "user", "content": content}],
             "output_config": {"effort": "low",
-                              "format": {"type": "json_schema", "schema": INTERPRET_SCHEMA}}})
+                              "format": {"type": "json_schema", "schema": INTERPRET_SCHEMA}}},
+            deadline)
         _check_stop(response)
         data = _parse_json(response)
         if not isinstance(data, dict):
@@ -311,8 +355,10 @@ class ClaudeProducer:
 
     # -- produce --
 
-    def produce(self, brief: SongBrief, kb: Any, analysis: dict) -> SongPlan:
-        """Plan the song in a tool-use loop of at most MAX_TURNS requests."""
+    def produce(self, brief: SongBrief, kb: Any, analysis: dict,
+                deadline_s: float = PRODUCE_DEADLINE_S) -> SongPlan:
+        """Plan the song in a tool-use loop of at most MAX_TURNS requests and deadline_s s."""
+        deadline = self._clock() + deadline_s
         retrieved: set[str] = set()
 
         def run_tool(name: str, args: dict[str, Any]) -> tuple[str, bool]:
@@ -350,7 +396,7 @@ class ClaudeProducer:
                 "cache_control": _EPHEMERAL}  # caches the growing conversation tail
             if turn == MAX_TURNS - 1:
                 params["tool_choice"] = {"type": "none"}
-            response = self._send(params)
+            response = self._send(params, deadline)
             _check_stop(response)
             calls = [b for b in response.content if getattr(b, "type", None) == "tool_use"]
             if response.stop_reason != "tool_use" or not calls:

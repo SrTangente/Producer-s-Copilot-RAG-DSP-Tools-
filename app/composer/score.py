@@ -15,6 +15,16 @@ ROLE_RANGES: dict[str, tuple[int, int]] = {
 _UNTONAL_ROLES = ("kick", "snare", "clap", "hat_closed", "hat_open", "fx", "texture")
 _ROLE_GROUPS = (("bass", "pad", "lead", "pluck", "keys"),
                 ("kick", "snare", "clap", "hat_closed", "hat_open"), ("fx", "texture"))
+ROLES: tuple[str, ...] = tuple(role for group in _ROLE_GROUPS for role in group)
+
+# Bounds on untrusted plans, so a plan cannot scale render time and memory without limit.
+MAX_TRACKS = 12
+MAX_SECTIONS = 16
+MAX_SECTION_NAME = 40
+MAX_MOTIF_NOTES = 32
+MAX_REASONS = 12
+MAX_DECISION_CHARS = 300
+MAX_REASON_SOURCES = 5
 
 
 @dataclass
@@ -209,20 +219,85 @@ def _clamp01(value: float) -> float:
     return min(1.0, max(0.0, value))
 
 
+def _bounded_tracks(tracks: list[TrackSpec], brief: SongBrief,
+                    fixes: list[str]) -> list[TrackSpec]:
+    """Known roles, unique ids (first kept), at most MAX_TRACKS, presets that exist."""
+    specs: list[TrackSpec] = []
+    seen: set[str] = set()
+    for spec in tracks:
+        if spec.role not in ROLES:
+            fixes.append(f"track {spec.id[:40]!r}: unknown role {spec.role[:40]!r}, dropped")
+        elif spec.id in seen:
+            fixes.append(f"track {spec.id[:40]!r}: duplicate id, dropped")
+        else:
+            seen.add(spec.id)
+            specs.append(spec)
+    if len(specs) > MAX_TRACKS:
+        fixes.append(f"{len(specs) - MAX_TRACKS} track(s) over the limit of {MAX_TRACKS} dropped")
+        specs = specs[:MAX_TRACKS]
+    for i, spec in enumerate(specs):
+        if spec.preset not in PRESET_NAMES:
+            preset = _replacement_preset(spec, brief)
+            fixes.append(f"track {spec.id[:40]!r}: unknown preset {spec.preset[:40]!r} -> "
+                         f"{preset!r}")
+            specs[i] = replace(spec, preset=preset)
+    return specs
+
+
+def _bounded_motif(motif: list[tuple[float, float, int]] | None, length: float,
+                   fixes: list[str]) -> list[tuple[float, float, int]] | None:
+    """At most MAX_MOTIF_NOTES notes, MIDI pitches, starts inside the song."""
+    if not motif:
+        return motif
+    notes = [n for n in motif if 0 <= n[2] <= 127 and 0 <= n[0] < length]
+    if len(notes) < len(motif):
+        fixes.append(f"motif: {len(motif) - len(notes)} note(s) out of pitch range or outside "
+                     "the song dropped")
+    if len(notes) > MAX_MOTIF_NOTES:
+        fixes.append(f"motif: {len(notes) - MAX_MOTIF_NOTES} note(s) over the limit of "
+                     f"{MAX_MOTIF_NOTES} dropped")
+        notes = notes[:MAX_MOTIF_NOTES]
+    return notes or None
+
+
+def _bounded_reasons(reasons: list[Reason], fixes: list[str]) -> list[Reason]:
+    """At most MAX_REASONS reasons, short decisions, few sources each."""
+    if len(reasons) > MAX_REASONS:
+        fixes.append(f"{len(reasons) - MAX_REASONS} reason(s) over the limit of "
+                     f"{MAX_REASONS} dropped")
+    bounded = []
+    for i, reason in enumerate(reasons[:MAX_REASONS]):
+        decision, sources = reason.decision, list(reason.sources)
+        if len(decision) > MAX_DECISION_CHARS:
+            fixes.append(f"reason {i + 1}: decision cut to {MAX_DECISION_CHARS} characters")
+            decision = decision[:MAX_DECISION_CHARS]
+        if len(sources) > MAX_REASON_SOURCES:
+            fixes.append(f"reason {i + 1}: sources cut to {MAX_REASON_SOURCES}")
+            sources = sources[:MAX_REASON_SOURCES]
+        bounded.append(Reason(decision, sources))
+    return bounded
+
+
 def validate_plan(plan: SongPlan, brief: SongBrief) -> tuple[SongPlan, list[str]]:
-    """Return a corrected copy of the plan and a human-readable list of corrections."""
+    """Return a corrected, bounded copy of the plan and a human-readable list of corrections."""
     fixes: list[str] = []
     fallback = GENRES[brief.genre].progressions_for(brief.key.mode)[0]
-    track_ids = {t.id for t in plan.tracks}
+    specs = _bounded_tracks(plan.tracks, brief, fixes)
+    track_ids = {t.id for t in specs}
 
+    if len(plan.sections) > MAX_SECTIONS:
+        fixes.append(f"{len(plan.sections) - MAX_SECTIONS} section(s) over the limit of "
+                     f"{MAX_SECTIONS} dropped")
     sections = []
-    for sec in plan.sections:
-        bars, energy = sec.bars, sec.energy
+    for sec in plan.sections[:MAX_SECTIONS]:
+        name, bars, energy = sec.name[:MAX_SECTION_NAME], sec.bars, sec.energy
+        if name != sec.name:
+            fixes.append(f"section {name!r}...: name cut to {MAX_SECTION_NAME} characters")
         if bars < 1:
-            fixes.append(f"section {sec.name!r}: bars {bars} -> 1")
+            fixes.append(f"section {name!r}: bars {bars} -> 1")
             bars = 1
         if not 0.0 <= energy <= 1.0:
-            fixes.append(f"section {sec.name!r}: energy {energy} clamped to {_clamp01(energy)}")
+            fixes.append(f"section {name!r}: energy {energy} clamped to {_clamp01(energy)}")
             energy = _clamp01(energy)
         chords = []
         for i, roman in enumerate(sec.chords):
@@ -230,30 +305,22 @@ def validate_plan(plan: SongPlan, brief: SongBrief) -> tuple[SongPlan, list[str]
                 chords.append(roman)
             else:
                 new = fallback[i % len(fallback)]
-                fixes.append(f"section {sec.name!r}: chord {roman!r} at bar {i + 1} -> {new!r}")
+                fixes.append(f"section {name!r}: chord {roman[:20]!r} at bar {i + 1} -> {new!r}")
                 chords.append(new)
         tracks = []
         for tid in sec.tracks:
             if tid in track_ids:
                 tracks.append(tid)
             else:
-                fixes.append(f"section {sec.name!r}: unknown track {tid!r} dropped")
-        sections.append(SectionPlan(sec.name, bars, energy, chords, tracks))
+                fixes.append(f"section {name!r}: unknown track {tid[:40]!r} dropped")
+        sections.append(SectionPlan(name, bars, energy, chords, tracks))
 
-    specs = []
-    for spec in plan.tracks:
-        if spec.preset in PRESET_NAMES:
-            specs.append(spec)
-        else:
-            preset = _replacement_preset(spec, brief)
-            fixes.append(f"track {spec.id!r}: unknown preset {spec.preset!r} -> {preset!r}")
-            specs.append(replace(spec, preset=preset))
-
-    section_names = {s.name for s in plan.sections}
+    section_names = {s.name for s in sections}
     automations = []
     for auto in plan.automations:
-        label = f"automation {auto.param} on {auto.track!r}/{auto.section!r}"
-        if auto.track not in track_ids or auto.section not in section_names:
+        section = auto.section[:MAX_SECTION_NAME]
+        label = f"automation {auto.param[:20]} on {auto.track[:40]!r}/{section!r}"
+        if auto.track not in track_ids or section not in section_names:
             fixes.append(f"{label}: unknown track or section, dropped")
         elif auto.param not in AUTOMATION_PARAMS:
             fixes.append(f"{label}: unknown parameter, dropped")
@@ -261,9 +328,10 @@ def validate_plan(plan: SongPlan, brief: SongBrief) -> tuple[SongPlan, list[str]
             start, end = _clamp01(auto.start), _clamp01(auto.end)
             if (start, end) != (auto.start, auto.end):
                 fixes.append(f"{label}: values clamped to [0, 1]")
-            automations.append(replace(auto, start=start, end=end))
+            automations.append(replace(auto, section=section, start=start, end=end))
 
-    fixed = SongPlan(sections, specs, plan.motif, automations, list(plan.reasons))
+    motif = _bounded_motif(plan.motif, sum(s.bars for s in sections) * BEATS_PER_BAR, fixes)
+    fixed = SongPlan(sections, specs, motif, automations, _bounded_reasons(plan.reasons, fixes))
     return fixed, fixes
 
 

@@ -1,8 +1,10 @@
 import pytest
 
 from app.composer.genres import TrackSpec
-from app.composer.score import (ROLE_RANGES, Note, SONG_PLAN_SCHEMA, Automation, Reason, SectionPlan,
-                                SongPlan, validate_plan, validate_score)
+from app.composer.score import (MAX_DECISION_CHARS, MAX_MOTIF_NOTES, MAX_REASON_SOURCES,
+                                MAX_REASONS, MAX_SECTION_NAME, MAX_SECTIONS, MAX_TRACKS,
+                                ROLE_RANGES, ROLES, Note, SONG_PLAN_SCHEMA, Automation, Reason,
+                                SectionPlan, SongPlan, validate_plan, validate_score)
 from app.composer.theory import chord, split_roman
 from app.dsp.presets import PRESET_NAMES
 
@@ -146,3 +148,54 @@ def test_chord_tone_snaps_in_plain_chord(score_from_fixture):
 @pytest.mark.parametrize("roman", ["V7", "IVmaj7"])
 def test_chord_tone_kept_in_suffixed_chord(score_from_fixture, roman):
     assert _chord_tone_score(score_from_fixture, [roman, roman]) == 61
+
+
+def test_roles_are_the_composer_roles():
+    from app.composer.parts import CHORD_ROLES, DRUM_PITCHES, MELODIC_ROLES
+    assert set(DRUM_PITCHES) | set(MELODIC_ROLES) | set(CHORD_ROLES) | {"bass"} <= set(ROLES)
+    assert set(ROLE_RANGES) <= set(ROLES)
+    assert {"fx", "texture"} <= set(ROLES)
+
+
+def test_oversized_bogus_plan_is_bounded(brief_am_house):
+    tracks = [TrackSpec(f"t{i}", "pad", "warm_pad") for i in range(50)]
+    tracks.insert(1, TrackSpec("t0", "bass", "sub_bass"))       # duplicate id
+    tracks.insert(2, TrackSpec("kazoo", "kazoo", "warm_pad"))   # unknown role
+    sections = [SectionPlan("x" * 500 if i == 0 else f"s{i}", 4, 0.5, ["i"],
+                            ["t0", "kazoo", "t30"]) for i in range(30)]
+    plan = SongPlan(
+        sections=sections, tracks=tracks,
+        motif=[(i * 0.25, 0.25, 60 + i % 12) for i in range(200)] + [(0.0, 1.0, 300)],
+        automations=[Automation("t0", "cutoff", "x" * 500, 0.1, 0.9)],
+        reasons=[Reason("y" * 5000, [f"k{i}" for i in range(20)]) for _ in range(40)])
+    fixed, fixes = validate_plan(plan, brief_am_house)
+
+    assert len(fixed.tracks) == MAX_TRACKS
+    ids = [t.id for t in fixed.tracks]
+    assert len(set(ids)) == len(ids) and "kazoo" not in ids
+    assert fixed.tracks[0] == TrackSpec("t0", "pad", "warm_pad")  # the first t0 is kept
+    assert all(t.role in ROLES for t in fixed.tracks)
+    assert len(fixed.sections) == MAX_SECTIONS
+    assert all(len(s.name) <= MAX_SECTION_NAME for s in fixed.sections)
+    assert all(set(s.tracks) <= set(ids) for s in fixed.sections)  # kazoo, t30 dropped
+    # the automation follows its section's shortened name
+    assert [a.section for a in fixed.automations] == [fixed.sections[0].name]
+    length = sum(s.bars for s in fixed.sections) * 4
+    assert 0 < len(fixed.motif) <= MAX_MOTIF_NOTES
+    assert all(0 <= p <= 127 and 0 <= s < length for s, _, p in fixed.motif)
+    assert len(fixed.reasons) == MAX_REASONS
+    assert all(len(r.decision) <= MAX_DECISION_CHARS and len(r.sources) <= MAX_REASON_SOURCES
+               for r in fixed.reasons)
+    assert fixes and all(len(f) < 400 for f in fixes)
+    assert validate_plan(fixed, brief_am_house)[1] == []  # bounded plans are stable
+
+
+def test_motif_notes_outside_the_song_are_dropped(brief_am_house):
+    plan = _good_plan()  # 4 bars = 16 beats
+    plan.motif = [(0.0, 1.0, 57), (15.5, 0.5, 60), (16.0, 1.0, 60), (-1.0, 1.0, 60),
+                  (2.0, 1.0, -3)]
+    fixed, fixes = validate_plan(plan, brief_am_house)
+    assert fixed.motif == [(0.0, 1.0, 57), (15.5, 0.5, 60)]
+    assert fixes
+    plan.motif = [(20.0, 1.0, 60)]
+    assert validate_plan(plan, brief_am_house)[0].motif is None

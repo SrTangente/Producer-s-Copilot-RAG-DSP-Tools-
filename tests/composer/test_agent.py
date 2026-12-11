@@ -16,7 +16,7 @@ from app.composer.agent import ClaudeProducer, LLMError
 from app.composer.brief import BriefPart, merge_parts
 from app.composer.genres import GENRES
 from app.composer.procedural import expand_plan
-from app.composer.score import SONG_PLAN_SCHEMA, validate_plan, validate_score
+from app.composer.score import ROLES, SONG_PLAN_SCHEMA, validate_plan, validate_score
 from app.dsp.preset_names import PRESET_NAMES
 from app.knowledge import KnowledgeBase
 
@@ -37,11 +37,30 @@ def response(*blocks, stop_reason="end_turn"):
     return SimpleNamespace(content=list(blocks), stop_reason=stop_reason)
 
 
+class FakeClock:
+    """An injectable monotonic clock that only moves when told to."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+class Slow:
+    """A scripted response that streams `events` events, each advancing `clock` by `step` s."""
+
+    def __init__(self, message, clock, events, step):
+        self.message, self.clock, self.events, self.step = message, clock, events, step
+
+
 class FakeStream:
-    """Context manager like the SDK's MessageStream: raises on enter or returns a message."""
+    """Context manager like the SDK's MessageStream: raises on enter, or yields events and
+    then returns a message. Records whether it was closed (exited)."""
 
     def __init__(self, outcome):
         self.outcome = outcome
+        self.closed = False
 
     def __enter__(self):
         if isinstance(self.outcome, BaseException):
@@ -49,10 +68,19 @@ class FakeStream:
         return self
 
     def __exit__(self, *exc):
+        self.closed = True
         return False
 
+    def __iter__(self):
+        if isinstance(self.outcome, Slow):
+            for _ in range(self.outcome.events):
+                self.outcome.clock.now += self.outcome.step
+                yield SimpleNamespace(type="ping")
+        else:
+            yield SimpleNamespace(type="message_stop")
+
     def get_final_message(self):
-        return self.outcome
+        return self.outcome.message if isinstance(self.outcome, Slow) else self.outcome
 
 
 class FakeClient:
@@ -66,16 +94,24 @@ class FakeClient:
         self.script = list(script)
         self.requests = []
         self.tool_names = {}  # tool_use id -> tool name, for every call the fake made
+        self.options = []  # with_options(...) kwargs, one per request
+        self.streams = []
         self.beta = SimpleNamespace(messages=SimpleNamespace(stream=self._stream))
+
+    def with_options(self, **options):
+        self.options.append(options)
+        return self
 
     def _stream(self, **params):
         self.requests.append({**params, "messages": list(params["messages"])})
         step = self.script[min(len(self.requests), len(self.script)) - 1]
         outcome = step(params) if callable(step) else step
         if not isinstance(outcome, BaseException):
-            self.tool_names.update({b.id: b.name for b in outcome.content
+            message = outcome.message if isinstance(outcome, Slow) else outcome
+            self.tool_names.update({b.id: b.name for b in message.content
                                     if b.type == "tool_use"})
-        return FakeStream(outcome)
+        self.streams.append(FakeStream(outcome))
+        return self.streams[-1]
 
     def tool_results(self):
         """(tool_use_id, result block) for every tool result sent back, in order."""
@@ -149,7 +185,7 @@ def scripted_session(extra_sources=()):
     )
 
 
-def sdk_error(cls, message):
+def sdk_error(cls, message, body=None):
     request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
     if cls is anthropic.APITimeoutError:
         return cls(request=request)
@@ -159,7 +195,7 @@ def sdk_error(cls, message):
               anthropic.RateLimitError: 429, anthropic.OverloadedError: 529,
               anthropic.BadRequestError: 400, anthropic.InternalServerError: 500}[cls]
     return cls(message, response=httpx2.Response(status, request=request),
-               body={"error": {"message": message}})
+               body=body or {"type": "error", "error": {"type": "api_error", "message": message}})
 
 
 # --- fixtures ----------------------------------------------------------------------------
@@ -274,6 +310,17 @@ def test_tool_results_are_compact(kb, brief):
     assert results["template-2"]["is_error"] is True
 
 
+def test_unknown_tool_is_an_error_result(kb, brief):
+    client = FakeClient(
+        response(tool_use("delete_everything", {"genre": "house"}, "x-1"),
+                 stop_reason="tool_use"),
+        lambda params: response(text_block(json.dumps(house_plan([])))))
+    plan = ClaudeProducer("sk-test", client=client).produce(brief, kb, {})
+    result = dict(client.tool_results())["x-1"]
+    assert result["is_error"] is True and "Unknown tool" in result["content"]
+    assert plan.sections
+
+
 def test_search_drops_weak_hits(kb, brief):
     strong, weak = kb.chunks[0], kb.chunks[1]
     searches = []
@@ -362,6 +409,17 @@ def test_errors_never_leak_key(cls, category, brief, kb, caplog):  # Review Focu
     assert exc.value.__cause__ is None and exc.value.__context__ is None
 
 
+@pytest.mark.parametrize("body", [
+    {"type": "error", "error": {"type": "invalid_request_error", "message":
+     "Your credit balance is too low to access the Anthropic API. Please go to Plans & "
+     "Billing to upgrade or purchase credits."}},
+    {"type": "error", "error": {"type": "billing_error", "message": "Billing issue."}}])
+def test_low_credit_balance(body, brief, kb):
+    error = sdk_error(anthropic.BadRequestError, "bad request", body=body)
+    with pytest.raises(LLMError, match="^Claude request failed: credit balance$"):
+        ClaudeProducer(KEY, client=FakeClient(error)).produce(brief, kb, {})
+
+
 def test_interpret_errors_never_leak_key(caplog):
     caplog.set_level(logging.DEBUG)
     producer = ClaudeProducer(KEY, client=FakeClient(
@@ -387,6 +445,53 @@ def test_client_is_built_lazily_with_the_key(monkeypatch, brief, kb):
     assert built[0]["api_key"] == KEY and built[0]["max_retries"] == 1
     assert 0 < built[0]["timeout"] <= 120
     assert KEY not in repr(producer)
+
+
+# --- deadlines ---------------------------------------------------------------------------
+
+def test_deadline_cuts_a_request_that_is_still_streaming(kb, brief):
+    clock = FakeClock()
+    client = FakeClient(Slow(response(text_block(json.dumps(house_plan([])))), clock,
+                             events=100, step=5.0))
+    with pytest.raises(LLMError, match="^Claude request failed: timeout$") as exc:
+        ClaudeProducer("sk-test", client=client, clock=clock).produce(brief, kb, {})
+    assert 150.0 <= clock.now <= 155.0  # cut at the first event past the deadline, not 500 s
+    assert client.streams[0].closed
+    assert client.options == [{"timeout": 60.0, "max_retries": 1}]
+    assert exc.value.__cause__ is None and exc.value.__context__ is None
+
+
+def test_deadline_is_checked_before_each_request(kb, brief):
+    clock = FakeClock()
+    client = FakeClient(
+        Slow(response(tool_use("get_genre_template", {"genre": "house"}, "template-1"),
+                      stop_reason="tool_use"), clock, events=10, step=11.0),
+        Slow(response(tool_use("get_genre_template", {"genre": "house"}, "template-2"),
+                      stop_reason="tool_use"), clock, events=1, step=1.0),
+        Slow(response(text_block(json.dumps(house_plan([])))), clock, events=1, step=1.0))
+    producer = ClaudeProducer("sk-test", client=client, clock=clock)
+    plan = producer.produce(brief, kb, {}, deadline_s=140.0)
+    assert plan.sections
+    # 110 s used by the first request: the second gets 30 s and no retry, the third 29 s
+    assert client.options == [{"timeout": 60.0, "max_retries": 1},
+                              {"timeout": 30.0, "max_retries": 0},
+                              {"timeout": 29.0, "max_retries": 0}]
+
+    clock.now = 0.0
+    late = FakeClient(Slow(response(tool_use("get_genre_template", {"genre": "house"}, "t-1"),
+                                    stop_reason="tool_use"), clock, events=1, step=200.0))
+    with pytest.raises(LLMError, match="timeout"):
+        ClaudeProducer("sk-test", client=late, clock=clock).produce(brief, kb, {})
+    assert len(late.requests) == 1  # no second request once the deadline has passed
+
+
+def test_interpret_has_a_shorter_deadline():
+    clock = FakeClock()
+    client = FakeClient(Slow(interpretation({"genre": "lofi"}), clock, events=50, step=1.0))
+    with pytest.raises(LLMError, match="timeout"):
+        ClaudeProducer("sk-test", client=client, clock=clock).interpret("lofi", None)
+    assert client.options == [{"timeout": 45.0, "max_retries": 0}]
+    assert 45.0 <= clock.now <= 46.0
 
 
 # --- interpret ---------------------------------------------------------------------------
@@ -454,6 +559,31 @@ def test_interpret_image_formats(tmp_path, fmt, media_type):
         assert sent.size == (300, 200)
 
 
+def test_interpret_large_jpeg_is_downscaled(tmp_path):
+    path = tmp_path / "photo.jpg"
+    Image.new("RGB", (3000, 2000), (90, 20, 20)).save(path, "JPEG")
+    client = FakeClient(interpretation(image_fields={"mood": "dark"}))
+    ClaudeProducer("sk-test", client=client).interpret("", path)
+    [image] = [b for b in client.requests[0]["messages"][0]["content"] if b["type"] == "image"]
+    with Image.open(io.BytesIO(base64.b64decode(image["source"]["data"]))) as sent:
+        assert max(sent.size) <= 1024 and sent.format == "JPEG"
+
+
+def test_interpret_rejects_huge_images(tmp_path):
+    path = tmp_path / "huge.png"
+    Image.new("1", (8000, 6000)).save(path)  # 48 MP
+    client = FakeClient()
+    with pytest.raises(LLMError, match="image too large"):
+        ClaudeProducer("sk-test", client=client).interpret("lofi", path)
+    assert client.requests == []
+
+
+def test_interpret_caps_mood():
+    client = FakeClient(interpretation({"mood": "m" * 100}))
+    [part] = ClaudeProducer("sk-test", client=client).interpret("lofi", None)
+    assert part.fields == {"mood": "m" * 40}
+
+
 def test_interpret_unreadable_image(tmp_path):
     path = tmp_path / "not-an-image.png"
     path.write_bytes(b"hello")
@@ -475,4 +605,5 @@ def test_interpret_refusal_raises():
 
 def test_module_exports():
     assert agent.MAX_TURNS == 6
+    assert agent.ROLES is ROLES  # one canonical role set
     assert issubclass(LLMError, RuntimeError)
