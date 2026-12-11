@@ -13,4 +13,4 @@ run:
 	uvicorn app.main:app --reload --port 8000
 
 docker:
-	docker build -t producers-copilot . && docker run --rm -p 7860:7860 -e ANTHROPIC_API_KEY producers-copilot
+	docker build -t producers-copilot . && docker run --rm -p 7860:7860 producers-copilot

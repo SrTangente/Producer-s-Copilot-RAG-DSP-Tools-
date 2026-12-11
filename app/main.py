@@ -13,16 +13,18 @@ one.
 from __future__ import annotations
 
 import gc
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -35,6 +37,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .composer.genres import GENRES
 from .jobs import JobExpired, JobManager, QueueFull
@@ -55,7 +59,12 @@ MELODY_MAX_MB = 5
 MELODY_EXTENSIONS = {".webm", ".ogg", ".wav", ".m4a", ".mp3"}
 IMAGE_MAX_MB = 8
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
-COMPOSE_RATE_LIMIT_PER_HOUR = int(os.environ.get("COMPOSE_RATE_LIMIT_PER_HOUR", "10"))
+COMPOSE_RATE_LIMIT_PER_HOUR = int(os.environ.get("COMPOSE_RATE_LIMIT_PER_HOUR", "10"))  # per IP
+COMPOSE_GLOBAL_LIMIT_PER_HOUR = int(os.environ.get("COMPOSE_GLOBAL_LIMIT_PER_HOUR", "60"))
+ANALYZE_RATE_LIMIT_PER_HOUR = int(os.environ.get("ANALYZE_RATE_LIMIT_PER_HOUR", "20"))  # per IP
+ANALYZE_WAIT_S = 5.0  # how long /analyze waits for the busy slot before answering 503
+# Whole request bodies, checked as they arrive: every upload at its limit, plus room for the form
+BODY_LIMITS = {"/compose": 74 * 1024 * 1024, "/analyze": 61 * 1024 * 1024}
 MIN_DURATION_S, DEFAULT_DURATION_S, MAX_DURATION_S = 60, 90, 180
 MAX_TEXT_CHARS = 500
 BAD_KEY = "That doesn't look like an Anthropic API key."
@@ -135,22 +144,36 @@ def install_key_redaction() -> None:
 
 
 class RateLimiter:
-    """Sliding-window limit per key (client IP), in memory."""
+    """Sliding-window limit per key (client IP), in memory.
 
-    def __init__(self, limit: int, window_s: float = 3600):
-        self.limit, self.window = limit, window_s
-        self._hits: dict[str, deque] = defaultdict(deque)
+    Keys are kept in the order they were last hit. A key whose hits have all left the
+    window is forgotten (the stalest are swept on every call), and past `max_keys` the
+    stalest key is evicted, so made-up addresses cannot grow the map without bound."""
+
+    def __init__(self, limit: int, window_s: float = 3600, *, max_keys: int = 10_000,
+                 clock: Callable[[], float] = time.monotonic):
+        self.limit, self.window, self.max_keys = limit, window_s, max_keys
+        self._clock = clock
+        self._hits: OrderedDict[str, deque] = OrderedDict()
         self._lock = threading.Lock()
 
     def allow(self, key: str) -> bool:
-        now = time.monotonic()
+        now = self._clock()
         with self._lock:
-            hits = self._hits[key]
+            self._sweep(now)
+            hits = self._hits.get(key)
+            if hits is None:
+                hits = self._hits[key] = deque()
+                while len(self._hits) > self.max_keys:
+                    self._hits.popitem(last=False)
             while hits and now - hits[0] > self.window:
                 hits.popleft()
             if len(hits) >= self.limit:
+                if not hits:
+                    del self._hits[key]
                 return False
             hits.append(now)
+            self._hits.move_to_end(key)
             return True
 
     def refund(self, key: str) -> None:
@@ -159,6 +182,20 @@ class RateLimiter:
             hits = self._hits.get(key)
             if hits:
                 hits.pop()
+            if hits is not None and not hits:
+                del self._hits[key]
+
+    def keys(self) -> int:
+        """How many keys are remembered."""
+        with self._lock:
+            return len(self._hits)
+
+    def _sweep(self, now: float) -> None:
+        while self._hits:
+            stalest_key, hits = next(iter(self._hits.items()))
+            if hits and now - hits[-1] <= self.window:
+                return
+            del self._hits[stalest_key]
 
 
 class _KeyedLocks:
@@ -191,34 +228,67 @@ class _Submission:
     upload_dir: Path
 
 
-class _OpenedFileResponse(FileResponse):
-    """A FileResponse over a file the route has already opened, so a job deleted by the
-    cleanup thread between the route and the body is still sent whole (POSIX keeps an open
-    file's data). Range requests work as in FileResponse; the file is closed at the end."""
+def job_file_response(path: Path, media_type: str) -> FileResponse:
+    """A response for a job's file; 404 "expired" if it is gone. The job manager keeps an
+    expired job's files for a grace period, so one that exists now is still there to send."""
+    if not path.is_file():
+        raise HTTPException(404, "expired")
+    return FileResponse(path, media_type=media_type)
 
-    def __init__(self, handle: BinaryIO, media_type: str):
-        self._handle = handle
-        super().__init__(handle.name, media_type=media_type,
-                         stat_result=os.fstat(handle.fileno()))
 
-    @asynccontextmanager
-    async def _open_file(self):  # Starlette opens self.path here; reuse the open handle
-        yield anyio.wrap_file(self._handle)
+class _BodyTooLarge(BaseException):
+    """Raised from receive(); a BaseException so FastAPI's body parsing does not turn it
+    into a 400."""
 
-    async def __call__(self, scope, receive, send) -> None:
+
+class BodyLimit:
+    """ASGI middleware capping POST bodies on the paths in `limits` (bytes).
+
+    A declared Content-Length over the cap gets 413 before anything is read; otherwise
+    the bytes are counted as they arrive (chunked or not) and the request is cut short with
+    413 once the count passes the cap. Starlette would otherwise spool every file part to
+    disk before the route could check its size."""
+
+    def __init__(self, inner: ASGIApp, limits: dict[str, int]):
+        self.app, self.limits = inner, limits
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        cap = self.limits.get(scope.get("path", "")) if scope["type"] == "http" else None
+        if cap is None or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        declared = Headers(scope=scope).get("content-length")
+        if declared is not None and (not declared.isdigit() or int(declared) > cap):
+            await self._too_large(cap, scope, receive, send)
+            return
+        received, started = 0, False
+
+        async def counting_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > cap:
+                    raise _BodyTooLarge
+            return message
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
         try:
-            await super().__call__(scope, receive, send)
-        finally:
-            self._handle.close()
+            await self.app(scope, counting_receive, tracking_send)
+        except _BodyTooLarge:
+            if started:
+                raise
+            await self._too_large(cap, scope, receive, send)
 
-
-def open_job_file(path: Path, media_type: str) -> FileResponse:
-    """A response for a job's file, opened now; 404 "expired" if it is gone."""
-    try:
-        handle = open(path, "rb")
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-        raise HTTPException(404, "expired") from None
-    return _OpenedFileResponse(handle, media_type)
+    @staticmethod
+    async def _too_large(cap: int, scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse({"detail": f"Request larger than {cap // (1024 * 1024)} MB"},
+                                status_code=413, headers={"connection": "close"})
+        await response(scope, receive, send)
 
 
 def _copy_limited(upload: UploadFile, dst: BinaryIO, max_mb: int, label: str) -> None:
@@ -238,6 +308,18 @@ def _looks_like_image(path: Path) -> bool:
             or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"))
 
 
+def _looks_like_audio(path: Path) -> bool:
+    """WAV, Ogg, MP3 (ID3 tag or MPEG frame sync), WebM/Matroska, FLAC, AIFF or MP4/M4A,
+    by their first bytes."""
+    with path.open("rb") as f:
+        head = f.read(12)
+    return (head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+            or head.startswith((b"OggS", b"ID3", b"\x1a\x45\xdf\xa3", b"fLaC"))
+            or (len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
+            or (head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"))
+            or head[4:8] == b"ftyp")
+
+
 def _save_upload(upload: UploadFile | None, dest_dir: Path, field: str,
                  extensions: set[str], max_mb: int) -> Path | None:
     """Save the upload as `<field><suffix>` in dest_dir; None if nothing was sent.
@@ -253,12 +335,26 @@ def _save_upload(upload: UploadFile | None, dest_dir: Path, field: str,
         _copy_limited(upload, out, max_mb, f"The {field} file is")
     if field == "image" and not _looks_like_image(path):
         raise HTTPException(415, "The image must be a PNG, JPEG or WebP file")
+    if field != "image" and not _looks_like_audio(path):
+        raise HTTPException(415, f"The {field} file is not a recognised audio format")
     return path
 
 
-def _client_ip(request: Request) -> str:
-    return request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
-        request.client.host if request.client else "unknown")
+def client_ip(request: Request) -> str:
+    """The visitor's address: True-Client-IP or CF-Connecting-IP (set by Cloudflare, in
+    front of Render), else the rightmost X-Forwarded-For entry (the one the last proxy
+    added; the left ones are whatever the client sent), else the socket peer. A value that
+    is not an IP address falls back to the socket peer."""
+    peer = request.client.host if request.client else "unknown"
+    headers = request.headers
+    forwarded = headers.get("x-forwarded-for", "").split(",")[-1].strip()
+    claimed = headers.get("true-client-ip") or headers.get("cf-connecting-ip") or forwarded
+    if not claimed:
+        return peer
+    try:
+        return str(ipaddress.ip_address(claimed.strip()))
+    except ValueError:
+        return peer
 
 
 # --- the app ----------------------------------------------------------------------------
@@ -273,6 +369,8 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
     # One analysis or composition at a time keeps memory bounded; others wait their turn
     analysis_slot = threading.BoundedSemaphore(1)
     limiter = RateLimiter(COMPOSE_RATE_LIMIT_PER_HOUR)
+    global_limiter = RateLimiter(COMPOSE_GLOBAL_LIMIT_PER_HOUR, max_keys=1)
+    analyze_limiter = RateLimiter(ANALYZE_RATE_LIMIT_PER_HOUR)
     encode_locks = _KeyedLocks()
 
     def compose(inputs: ComposeInputs, out_dir: Path, progress: Callable[[str, float], None]) -> dict:
@@ -294,7 +392,8 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
         install_key_redaction()
         shutil.rmtree(uploads_root, ignore_errors=True)  # from jobs that died with a restart
         uploads_root.mkdir(parents=True)
-        api.state.kb = KnowledgeBase() if run is None else None
+        # slow (seconds); in a thread so the event loop stays free
+        api.state.kb = await anyio.to_thread.run_sync(KnowledgeBase) if run is None else None
         api.state.jobs = JobManager(data_dir / "jobs", run_job)
         try:
             yield
@@ -305,6 +404,7 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
                   description="Compose an original song from a description, a reference "
                               "track, a hummed melody or an image.")
     api.state.analysis_slot = analysis_slot
+    api.add_middleware(BodyLimit, limits=BODY_LIMITS)
 
     @api.exception_handler(JobExpired)
     async def job_expired(_request: Request, _exc: JobExpired):
@@ -318,7 +418,7 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
 
     # --- helpers -------------------------------------------------------------------------
 
-    def analyze_upload(upload: UploadFile) -> dict:
+    def analyze_upload(upload: UploadFile, client: str) -> dict:
         suffix = Path(upload.filename or "").suffix.lower()
         if suffix not in ALLOWED_EXTENSIONS:
             raise HTTPException(415, f"Unsupported file type '{suffix or '?'}'. "
@@ -332,11 +432,14 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
                 raise
             path = tmp.name
         try:
-            with analysis_slot:
-                try:
-                    return analyze_audio(path)
-                finally:
-                    gc.collect()
+            if not analysis_slot.acquire(timeout=ANALYZE_WAIT_S):  # a song may be rendering
+                analyze_limiter.refund(client)
+                raise HTTPException(503, "busy")
+            try:
+                return analyze_audio(path)
+            finally:
+                analysis_slot.release()
+                gc.collect()
         except AudioLoadError as exc:
             raise HTTPException(422, str(exc)) from exc
         finally:
@@ -350,7 +453,7 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
         status = jobs().status(job_id)
         if status["state"] != "done":
             raise HTTPException(409, "not ready")
-        return status["result"]["files"]
+        return (status["result"] or {}).get("files") or {}
 
     def job_path(job_id: str, name: str) -> Path:
         try:
@@ -371,6 +474,12 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
                 try:
                     encode_mp3(src, partial)
                     os.replace(partial, dst)
+                except FileNotFoundError:
+                    raise HTTPException(404, "expired") from None
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    if not src.is_file():  # the job was deleted while encoding
+                        raise HTTPException(404, "expired") from None
+                    raise
                 finally:
                     partial.unlink(missing_ok=True)
         return dst
@@ -378,7 +487,7 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
     # --- routes --------------------------------------------------------------------------
 
     @api.get("/health")
-    def health():
+    async def health():
         return {"status": "ok", "queue": jobs().active(), "quality": current_quality().name,
                 "claude": "per-request key"}
 
@@ -395,9 +504,13 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
             return []
 
     @api.post("/analyze")
-    def analyze(file: UploadFile = File(...)):
+    def analyze(request: Request, file: UploadFile = File(...)):
         """Analyze an uploaded audio file and return DSP metrics."""
-        return analyze_upload(file)
+        client = client_ip(request)
+        if not analyze_limiter.allow(client):
+            raise HTTPException(429, f"Limit of {ANALYZE_RATE_LIMIT_PER_HOUR} analyses an hour "
+                                     "reached; please try again later.")
+        return analyze_upload(file, client)
 
     @api.post("/compose", status_code=202)
     def compose_song(request: Request,
@@ -412,10 +525,14 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
         api_key = anthropic_key.strip() or None
         if api_key is not None and not _KEY.fullmatch(api_key):
             raise HTTPException(422, BAD_KEY)
-        client = _client_ip(request)
+        client = client_ip(request)
         if not limiter.allow(client):
             raise HTTPException(429, f"Limit of {COMPOSE_RATE_LIMIT_PER_HOUR} songs an hour "
                                      "reached; please try again later.")
+        if not global_limiter.allow("all"):
+            limiter.refund(client)
+            raise HTTPException(429, "The composer has made all the songs it can this hour; "
+                                     "please try again later.")
         upload_dir = Path(tempfile.mkdtemp(dir=uploads_root))
         try:
             inputs = ComposeInputs(
@@ -432,6 +549,7 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
                 raise HTTPException(503, str(exc)) from None
         except BaseException:
             limiter.refund(client)
+            global_limiter.refund("all")
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise
         log.info("job %s queued (reference=%s, melody=%s, image=%s, claude=%s)", job_id,
@@ -448,16 +566,18 @@ def create_app(*, run: ComposeRun | None = None, data_dir: Path | None = None) -
         if name not in JOB_FILES:
             raise HTTPException(404, "Not Found")
         key, media_type = JOB_FILES[name]
-        files = done_files(job_id)
-        path = as_mp3(job_id, files[key]) if name == "premaster.mp3" else job_path(job_id, files[key])
-        return open_job_file(path, media_type)
+        stored = done_files(job_id).get(key)
+        if not isinstance(stored, str):
+            raise HTTPException(404, "Not Found")
+        path = as_mp3(job_id, stored) if name == "premaster.mp3" else job_path(job_id, stored)
+        return job_file_response(path, media_type)
 
     @api.get("/jobs/{job_id}/stems/{track_id}.mp3")
     def job_stem(job_id: str, track_id: str):
-        stem = done_files(job_id)["stems"].get(track_id)
-        if stem is None:
+        stem = (done_files(job_id).get("stems") or {}).get(track_id)
+        if not isinstance(stem, str):
             raise HTTPException(404, "Unknown track")
-        return open_job_file(as_mp3(job_id, stem), "audio/mpeg")
+        return job_file_response(as_mp3(job_id, stem), "audio/mpeg")
 
     # --- web page ------------------------------------------------------------------------
 

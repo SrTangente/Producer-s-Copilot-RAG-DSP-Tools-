@@ -179,10 +179,19 @@ def test_finished_jobs_expire(tmp_path, managers):  # Review Focus 4
     clock.now += 2
     with pytest.raises(JobExpired):
         jm.status(jid)  # expired even before the cleanup runs
+    with pytest.raises(JobExpired):
+        jm.path(jid, "result.txt")
+    jm.cleanup()
+    # its files stay for the grace period, so a download that began just before is served
+    assert job_dir.is_dir()
+    clock.now += 118  # 179 s after it finished
+    jm.cleanup()
+    assert job_dir.is_dir()
+    clock.now += 1  # ttl (60 s) + grace (120 s)
     jm.cleanup()
     assert not job_dir.exists()
     with pytest.raises(JobExpired):
-        jm.path(jid, "result.txt")
+        jm.status(jid)
 
 
 def test_queued_and_running_jobs_never_expire(tmp_path, managers):
@@ -203,7 +212,7 @@ def test_the_cleanup_thread_removes_old_jobs(tmp_path, managers):
         ran.set()
         return instant_run(job_inputs, out_dir, progress)
 
-    jm = managers(tmp_path, run=run, ttl_s=0, cleanup_every_s=0.02)
+    jm = managers(tmp_path, run=run, ttl_s=0, grace_s=0, cleanup_every_s=0.02)
     jid = jm.submit(inputs())
     job_dir = tmp_path / jid
     assert ran.wait(5)

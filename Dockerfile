@@ -33,4 +33,6 @@ RUN python -m compileall -q app \
  && python -c "import numpy as np; from app.tools import estimate_bpm, estimate_key; y = np.random.default_rng(0).normal(0, .1, 66150).astype('float32'); estimate_bpm(y, 22050); estimate_key(y, 22050)"
 
 EXPOSE 7860
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --proxy-headers --forwarded-allow-ips='*'"]
+# The client address comes from Cloudflare's and Render's headers (app.main.client_ip), not
+# uvicorn's proxy handling, which would trust the client-controlled leftmost X-Forwarded-For.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --no-proxy-headers --limit-concurrency 32"]

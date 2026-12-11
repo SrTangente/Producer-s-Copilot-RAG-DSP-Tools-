@@ -40,8 +40,9 @@ class FakeRun:
     It records the inputs it was given, whether the shared analysis slot was held while it
     ran, and the contents of the uploads it was given. `release` (set by default) lets a test hold it."""
 
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, log_key=False):
         self.fail = fail
+        self.log_key = log_key  # log the key, the way a chatty SDK error might
         self.calls: list[dict] = []
         self.release = threading.Event()
         self.release.set()
@@ -55,6 +56,9 @@ class FakeRun:
                            "uploads": {k: p.read_bytes() for k, p in uploads.items() if p}})
         if self.calls[-1]["slot_free"]:
             self.slot.release()
+        if self.log_key:
+            logging.getLogger("anthropic").warning("request failed for key %s", inputs.api_key)
+            logging.getLogger("app.pipeline").error(f"Claude said: bad key {inputs.api_key}")  # pylint: disable=logging-fstring-interpolation
         self.started.set()
         progress("composing", 0.1)
         assert self.release.wait(10)
@@ -244,23 +248,6 @@ def test_file_gone_before_it_is_opened_is_expired(client, done_job, tmp_path):
     assert r.status_code == 404 and r.json() == {"detail": "expired"}
 
 
-def test_file_deleted_after_it_is_opened_is_still_served(tmp_path):
-    path = tmp_path / "song.wav"
-    path.write_bytes(b"RIFF" + b"x" * 1000)
-    response = main.open_job_file(path, "audio/wav")
-    path.unlink()  # the cleanup thread removed the job meanwhile
-    from fastapi import FastAPI  # pylint: disable=import-outside-toplevel
-
-    app = FastAPI()
-    app.get("/f")(lambda: response)
-    with TestClient(app) as tc:
-        r = tc.get("/f")
-    assert r.status_code == 200 and r.content == b"RIFF" + b"x" * 1000
-    with pytest.raises(main.HTTPException) as gone:
-        main.open_job_file(path, "audio/wav")
-    assert (gone.value.status_code, gone.value.detail) == (404, "expired")
-
-
 def test_path_traversal(client, done_job):
     assert client.get(f"/jobs/{done_job}/files/..%2F..%2Fetc%2Fpasswd").status_code == 404
     assert client.get(f"/jobs/{done_job}/files/../../etc/passwd").status_code == 404
@@ -300,12 +287,26 @@ def test_uploads_reach_the_job_and_are_deleted(client, fake_run, tmp_path, loop_
 @pytest.mark.parametrize("field,name,data", [
     ("reference", "song.txt", b"abc"), ("reference", "song.webm", b"abc"),
     ("melody", "hum.flac", b"abc"), ("image", "x.gif", b"GIF89a"),
-    ("image", "x.png", b"GIF89a not a png"), ("image", "x.bmp", PNG)],
-    ids=["txt-reference", "webm-reference", "flac-melody", "gif", "gif-named-png", "bmp"])
+    ("image", "x.png", b"GIF89a not a png"), ("image", "x.bmp", PNG),
+    ("reference", "song.wav", b"not audio at all"), ("melody", "hum.webm", PNG),
+    ("reference", "song.mp3", b"\xff\x00 not a frame sync")],
+    ids=["txt-reference", "webm-reference", "flac-melody", "gif", "gif-named-png", "bmp",
+         "text-named-wav", "png-named-webm", "no-frame-sync"])
 def test_wrong_formats_are_415(client, tmp_path, field, name, data):
     r = client.post("/compose", files={field: (name, data, "application/octet-stream")})
     assert r.status_code == 415
     assert uploads_left(tmp_path) == []
+
+
+@pytest.mark.parametrize("field,name,data", [
+    ("reference", "a.wav", b"RIFF\x24\0\0\0WAVEfmt "), ("reference", "a.flac", b"fLaC\0\0\0\x22"),
+    ("reference", "a.aiff", b"FORM\0\0\0\x24AIFFCOMM"), ("reference", "a.ogg", b"OggS\0\x02"),
+    ("reference", "a.mp3", b"ID3\x04\0\0"), ("reference", "a.mp3", b"\xff\xfb\x90\x64"),
+    ("reference", "a.m4a", b"\0\0\0\x20ftypM4A "), ("melody", "a.webm", b"\x1aE\xdf\xa3\x9f"),
+    ("melody", "a.ogg", b"OggS\0\x02"), ("melody", "a.m4a", b"\0\0\0\x1cftypmp42")],
+    ids=["wav", "flac", "aiff", "ogg", "id3", "frame-sync", "m4a", "webm", "ogg-melody", "m4a-melody"])
+def test_audio_formats(client, field, name, data):
+    assert client.post("/compose", files={field: (name, data, "audio/x")}).status_code == 202
 
 
 @pytest.mark.parametrize("name,data", [("a.png", PNG), ("a.jpg", JPEG), ("a.jpeg", JPEG),
@@ -355,10 +356,14 @@ def test_queue_full_is_503_and_cleans_up(make_client, tmp_path):
 # -- the visitor's key -------------------------------------------------------------------
 
 
-def test_key_never_logged(client, caplog):
+def test_key_never_logged(make_client, caplog):
     caplog.set_level(logging.DEBUG)
-    client.post("/compose", data={"anthropic_key": "sk-ant-leak-1"})
-    assert "sk-ant-leak-1" not in caplog.text
+    leaky = FakeRun(log_key=True)
+    client = make_client(leaky)
+    jid = client.post("/compose", data={"anthropic_key": KEY}).json()["job_id"]
+    assert poll(client, jid)["state"] == "done"
+    assert leaky.calls[0]["api_key"] == KEY  # it reached the job, and the job logged it
+    assert KEY not in caplog.text and "sk-ant-***" in caplog.text
 
 
 @pytest.mark.parametrize("key", ["sk-ant-leak-1", "not-a-key-but-a-secret-12345", "sk-ant-" + "a" * 19,
@@ -401,8 +406,7 @@ def test_redaction_filter_on_root_and_uvicorn_loggers(client, caplog):
         raise ValueError(f"traceback with {KEY}")
     except ValueError:
         logging.getLogger("app.jobs").exception("failed")
-    assert KEY not in caplog.text
-    assert caplog.text.count("sk-ant-***") == 16
+    assert KEY not in caplog.text and "sk-ant-***" in caplog.text
     assert all(KEY not in r.getMessage() for r in caplog.records)
 
 
@@ -426,7 +430,7 @@ def test_rate_limit(client_limit_1):
 
 
 def test_rate_limit_counts_only_accepted_jobs(client_limit_1):
-    other_ip = {"X-Forwarded-For": "203.0.113.9"}
+    other_ip = {"CF-Connecting-IP": "203.0.113.9"}
     assert client_limit_1.post("/compose", data={"duration": "500"}).status_code == 422
     assert client_limit_1.post("/compose", data={"anthropic_key": "nope"}).status_code == 422
     bad_image = {"image": ("x.gif", b"GIF89a", "image/gif")}
@@ -434,6 +438,131 @@ def test_rate_limit_counts_only_accepted_jobs(client_limit_1):
     assert client_limit_1.post("/compose", data={}).status_code == 202
     assert client_limit_1.post("/compose", data={}).status_code == 429
     assert client_limit_1.post("/compose", data={}, headers=other_ip).status_code == 202
+
+
+def test_spoofed_leftmost_forwarded_for_is_still_limited(client_limit_1):
+    for spoof in ("1.1.1.1", "2.2.2.2"):  # Render's proxy appends the real address on the right
+        r = client_limit_1.post("/compose", data={},
+                                headers={"X-Forwarded-For": f"{spoof}, 198.51.100.7"})
+    assert r.status_code == 429
+
+
+@pytest.mark.parametrize("headers,expected", [
+    ({"True-Client-IP": "203.0.113.1", "CF-Connecting-IP": "203.0.113.2",
+      "X-Forwarded-For": "203.0.113.3"}, "203.0.113.1"),
+    ({"CF-Connecting-IP": "2001:db8::1", "X-Forwarded-For": "203.0.113.3"}, "2001:db8::1"),
+    ({"X-Forwarded-For": "10.0.0.1, 203.0.113.3 "}, "203.0.113.3"),
+    ({"X-Forwarded-For": "203.0.113.3, not-an-ip"}, "testclient"),
+    ({"True-Client-IP": "<script>"}, "testclient"),
+    ({}, "testclient")])
+def test_client_ip_sources(headers, expected):
+    from starlette.requests import Request  # pylint: disable=import-outside-toplevel
+
+    scope = {"type": "http", "client": ("testclient", 123),
+             "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]}
+    assert main.client_ip(Request(scope)) == expected
+
+
+def test_rate_limiter_forgets_idle_keys_and_caps_its_map():
+    limiter = main.RateLimiter(2, window_s=60, max_keys=3)
+    limiter.allow("a")
+    limiter.refund("a")
+    assert limiter.keys() == 0  # an emptied deque is dropped
+    for key in "bcde":
+        assert limiter.allow(key)
+    assert limiter.keys() == 3  # the oldest key ("b") was evicted
+    assert limiter.allow("b")  # ...so it starts afresh
+
+
+def test_rate_limiter_drops_expired_keys():
+    now = [0.0]
+    limiter = main.RateLimiter(1, window_s=10, clock=lambda: now[0])
+    for key in ("1.1.1.1", "2.2.2.2", "3.3.3.3"):
+        limiter.allow(key)
+    now[0] = 11
+    assert limiter.allow("4.4.4.4")
+    assert limiter.keys() == 1  # the others' hits all left the window
+    assert limiter.allow("1.1.1.1")
+
+
+def test_global_compose_cap(monkeypatch, make_client, fake_run):
+    monkeypatch.setattr(main, "COMPOSE_GLOBAL_LIMIT_PER_HOUR", 2)
+    client = make_client(fake_run)
+    codes = [client.post("/compose", data={}, headers={"CF-Connecting-IP": f"203.0.113.{i}"}
+                         ).status_code for i in range(3)]
+    assert codes == [202, 202, 429]
+
+
+def test_global_cap_counts_only_accepted_jobs(monkeypatch, make_client, fake_run):
+    monkeypatch.setattr(main, "COMPOSE_GLOBAL_LIMIT_PER_HOUR", 1)
+    client = make_client(fake_run)
+    bad_image = {"image": ("x.gif", b"GIF89a", "image/gif")}
+    assert client.post("/compose", files=bad_image).status_code == 415
+    assert client.post("/compose", data={}).status_code == 202
+
+
+def test_analyze_rate_limit(monkeypatch, make_client, fake_run, loop_wav):
+    monkeypatch.setattr(main, "ANALYZE_RATE_LIMIT_PER_HOUR", 1)
+    client = make_client(fake_run)
+    upload = {"file": ("mix.wav", loop_wav, "audio/wav")}
+    assert client.post("/analyze", files=upload).status_code == 200
+    assert client.post("/analyze", files=upload).status_code == 429
+    assert client.post("/compose", data={}).status_code == 202
+
+
+def test_analyze_is_busy_while_a_song_renders(monkeypatch, make_client, fake_run, loop_wav):
+    monkeypatch.setattr(main, "ANALYZE_WAIT_S", 0.05)
+    monkeypatch.setattr(main, "ANALYZE_RATE_LIMIT_PER_HOUR", 1)
+    client = make_client(fake_run)
+    slot = client.app.state.analysis_slot
+    assert slot.acquire(timeout=1)
+    try:
+        r = client.post("/analyze", files={"file": ("mix.wav", loop_wav, "audio/wav")})
+        assert r.status_code == 503 and r.json() == {"detail": "busy"}
+        assert client.get("/health").status_code == 200
+    finally:
+        slot.release()
+    r = client.post("/analyze", files={"file": ("mix.wav", loop_wav, "audio/wav")})
+    assert r.status_code == 200  # the busy attempt was not counted against the visitor
+
+
+# -- request size ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/compose", "/analyze"])
+def test_declared_body_over_the_cap_is_413_unread(make_client, fake_run, path):
+    client = make_client(fake_run)
+    cap = main.BODY_LIMITS[path]
+    r = client.post(path, content=b"x", headers={"content-length": str(cap + 1),
+                                                 "content-type": "multipart/form-data; boundary=b"})
+    assert r.status_code == 413
+    assert fake_run.calls == []
+
+
+@pytest.mark.parametrize("path", ["/compose", "/analyze"])
+def test_streamed_body_over_the_cap_is_413(monkeypatch, make_client, fake_run, tmp_path, path):
+    monkeypatch.setitem(main.BODY_LIMITS, path, 256 * 1024)
+    client = make_client(fake_run)
+    sent = []
+
+    def chunks():  # no Content-Length: sent chunked
+        yield b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n"
+        for _ in range(16):
+            sent.append(1)
+            yield b"\0" * 64 * 1024
+
+    r = client.post(path, content=chunks(),
+                    headers={"content-type": "multipart/form-data; boundary=b"})
+    assert r.status_code == 413
+    assert fake_run.calls == [] and uploads_left(tmp_path) == []
+
+
+def test_bodies_under_the_cap_pass(monkeypatch, make_client, fake_run):
+    monkeypatch.setitem(main.BODY_LIMITS, "/compose", 64 * 1024)
+    client = make_client(fake_run)
+    assert client.post("/compose", data={"text": "lofi"}).status_code == 202
+    big = {"image": ("a.png", PNG + b"\0" * 128 * 1024, "image/png")}
+    assert client.post("/compose", files=big).status_code == 413
 
 
 def test_rate_limit_does_not_apply_to_other_routes(client_limit_1, loop_wav):

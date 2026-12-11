@@ -30,6 +30,7 @@ from app.errors import InputError
 log = logging.getLogger(__name__)
 
 CLEANUP_EVERY_S = 300.0
+CLEANUP_GRACE_S = 120.0
 GENERIC_ERROR = "Something went wrong while composing. Please try again."
 _JOIN_TIMEOUT_S = 5.0
 _JOB_ID = re.compile(r"[0-9a-f]{32}")  # uuid4().hex
@@ -75,17 +76,19 @@ class JobManager:
 
     At most `max_queue` jobs wait behind the running one; `submit` raises QueueFull beyond
     that. A finished job (done or failed) expires `ttl_s` seconds after it ends: `status`
-    and `path` raise JobExpired, and the cleanup thread (every `cleanup_every_s`) deletes
-    its record and directory. Queued and running jobs never expire.
+    and `path` raise JobExpired. The cleanup thread (every `cleanup_every_s`) deletes its
+    record and directory `grace_s` later, so a file whose path was handed out just before
+    the expiry is still there to be served. Queued and running jobs never expire.
     """
 
     def __init__(self, work_dir: Path, run: Run, max_queue: int = 3, ttl_s: float = 3600,
                  *, clock: Callable[[], float] = time.monotonic,
-                 cleanup_every_s: float = CLEANUP_EVERY_S):
+                 cleanup_every_s: float = CLEANUP_EVERY_S, grace_s: float = CLEANUP_GRACE_S):
         self.work_dir = Path(work_dir)
         self._run = run
         self._max_queue = max_queue
         self._ttl_s = ttl_s
+        self._grace_s = grace_s
         self._clock = clock
         self._cleanup_every_s = cleanup_every_s
         self._jobs: dict[str, _Job] = {}
@@ -151,9 +154,10 @@ class JobManager:
         return root / name
 
     def cleanup(self) -> None:
-        """Delete the records and directories of expired jobs."""
+        """Delete the records and directories of jobs expired more than grace_s ago."""
         with self._lock:
-            expired = [job for job in self._jobs.values() if self._expired(job)]
+            expired = [job for job in self._jobs.values()
+                       if self._expired(job, after_s=self._ttl_s + self._grace_s)]
             for job in expired:
                 del self._jobs[job.id]
         for job in expired:
@@ -170,8 +174,10 @@ class JobManager:
 
     # -- internals (callers hold the lock) --
 
-    def _expired(self, job: _Job) -> bool:
-        return job.finished_at is not None and self._clock() - job.finished_at >= self._ttl_s
+    def _expired(self, job: _Job, after_s: float | None = None) -> bool:
+        """Whether the job finished at least `after_s` (default ttl_s) seconds ago."""
+        after_s = self._ttl_s if after_s is None else after_s
+        return job.finished_at is not None and self._clock() - job.finished_at >= after_s
 
     def _live(self, job_id: str) -> _Job:
         job = self._jobs.get(job_id)
