@@ -6,11 +6,10 @@ from dataclasses import dataclass
 
 from app.composer.parts import (CONTRAST_SECTIONS, STEP, Context, Span, chord_tones, energy_gain,
                                 swing_offset, velocity)
-from app.composer.score import BEATS_PER_BAR, Note
+from app.composer.score import BEATS_PER_BAR, MAX_MOTIF_BARS, Note
 from app.composer.theory import Key, chord, snap_to_scale, voice
 
 Motif = list[tuple[float, float, int]]  # (start beat, duration, MIDI pitch)
-MAX_MOTIF_BARS = 4
 
 _OPENING_CELLS = {  # onsets (beats) of a motif's first bar, by energy
     "calm": ((0, 2, 3), (0, 1.5, 2, 3)),

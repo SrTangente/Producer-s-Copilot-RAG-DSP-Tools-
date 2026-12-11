@@ -1,10 +1,11 @@
 import pytest
 
 from app.composer.genres import TrackSpec
-from app.composer.score import (MAX_DECISION_CHARS, MAX_MOTIF_NOTES, MAX_REASON_SOURCES,
-                                MAX_REASONS, MAX_SECTION_NAME, MAX_SECTIONS, MAX_TRACKS,
-                                ROLE_RANGES, ROLES, Note, SONG_PLAN_SCHEMA, Automation, Reason,
-                                SectionPlan, SongPlan, validate_plan, validate_score)
+from app.composer.score import (MAX_DECISION_CHARS, MAX_MOTIF_BARS, MAX_MOTIF_NOTES,
+                                MAX_REASON_SOURCES, MAX_REASONS, MAX_SECTION_NAME, MAX_SECTIONS,
+                                MAX_TRACKS, ROLE_RANGES, ROLES, Note, SONG_PLAN_SCHEMA,
+                                Automation, Reason, SectionPlan, SongPlan, validate_plan,
+                                validate_score)
 from app.composer.theory import chord, split_roman
 from app.dsp.presets import PRESET_NAMES
 
@@ -199,3 +200,11 @@ def test_motif_notes_outside_the_song_are_dropped(brief_am_house):
     assert fixes
     plan.motif = [(20.0, 1.0, 60)]
     assert validate_plan(plan, brief_am_house)[0].motif is None
+
+
+def test_a_dense_four_bar_motif_is_kept_whole(brief_am_house):  # R40
+    plan = _good_plan()  # 4 bars = 16 beats
+    plan.motif = [(i * 0.25, 0.25, 57 + i % 12) for i in range(64)]  # 16ths over 4 bars
+    assert MAX_MOTIF_NOTES == MAX_MOTIF_BARS * 16 == 64
+    fixed, fixes = validate_plan(plan, brief_am_house)
+    assert fixes == [] and fixed.motif == plan.motif

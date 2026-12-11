@@ -357,3 +357,36 @@ def test_a_lead_resting_in_the_outro_stays_silent_in_the_ending():
         assert melody.spec.id not in score.sections[-1].tracks
         assert _check_melody_ending(score, melody) == []
         assert melody.notes  # it did play earlier
+
+
+def test_a_preset_name_plays_its_role():  # R41
+    brief = merge_parts([BriefPart({"genre": "house", "instruments": ["fm_epiano"]}, "text")],
+                        90, 1)
+    plan = plan_procedural(brief)
+    keys = [t for t in plan.tracks if t.preset == "fm_epiano"]
+    assert [t.role for t in keys] == ["keys"]
+    # house has no keys of its own: the defaults stay and the electric piano joins them
+    assert {t.id for t in GENRES["house"].default_tracks} <= {t.id for t in plan.tracks}
+    score = expand_plan(plan, brief)
+    assert next(t for t in score.tracks if t.spec.preset == "fm_epiano").notes
+    assert brief.notes == []
+
+
+def test_a_preset_replaces_the_default_of_its_role():
+    brief = merge_parts([BriefPart({"genre": "house", "instruments": ["square_lead"]}, "text")],
+                        90, 1)
+    leads = [t for t in plan_procedural(brief).tracks if t.role == "lead"]
+    assert [(t.id, t.preset) for t in leads] == [("lead", "square_lead")]
+
+
+def test_ids_select_tracks_and_unknown_instruments_are_noted():
+    brief = merge_parts([BriefPart({"genre": "lofi", "instruments": ["kick", "bass", "banjo",
+                                                                     "warm_pad"]}, "text")],
+                        90, 1)
+    plan = plan_procedural(brief)
+    assert [(t.role, t.preset) for t in plan.tracks] == [
+        ("kick", "kick_lofi"), ("bass", "sub_bass"), ("pad", "warm_pad"),
+        ("lead", "ks_guitar")]  # the melody lead lofi adds when no melodic track is left
+    assert brief.notes == ["instrument 'banjo' ignored: not a preset or a lofi track"]
+    plan_procedural(brief)
+    assert len(brief.notes) == 1  # planning again does not repeat the note

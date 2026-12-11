@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 import soundfile as sf
@@ -42,3 +44,32 @@ def drum_loop(seconds=8.0, bpm=120, sr=SR, gain=0.5, seed=0):
     left = y
     right = 0.9 * y + 0.05 * rng.standard_normal(n) * gain
     return np.stack([left, right], axis=1).astype(np.float32)
+
+
+class FastFakeRenderer:
+    """Stands in for DSPRenderer: silence as long as the score, and a minimal report."""
+
+    def render(self, score, out_dir, progress):
+        # imported here so the tests that need no renderer do not load the DSP
+        from app.render.renderer import RenderResult, encode_mp3  # pylint: disable=C0415
+
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        progress("rendering:all", 0.0)
+        silence = np.zeros((int(score.total_beats * 60.0 / score.bpm * SR), 2), np.float32)
+        mix_wav = out_dir / "mix.wav"
+        sf.write(mix_wav, silence, SR, subtype="PCM_16")
+        premaster = out_dir / "premaster.flac"
+        sf.write(premaster, silence, SR, subtype="PCM_16")
+        progress("encoding", 0.9)
+        mix_mp3 = encode_mp3(mix_wav, out_dir / "mix.mp3")
+        report = {"master": {}, "stems": [], "render_seconds": 0.0, "quality": "fake"}
+        return RenderResult(mix_wav, mix_mp3, premaster, {}, report)
+
+
+@pytest.fixture(scope="session")
+def kb():
+    """The real knowledge base, built once for the session."""
+    from app.knowledge import KnowledgeBase  # pylint: disable=import-outside-toplevel
+
+    return KnowledgeBase()

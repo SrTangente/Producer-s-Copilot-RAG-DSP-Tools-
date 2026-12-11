@@ -14,6 +14,7 @@ from app.composer.parts_rhythm import bass_notes, drum_notes
 from app.composer.score import (BEATS_PER_BAR, ROLE_RANGES, Automation, Note, Reason, Score,
                                 ScoreTrack, SectionPlan, SongPlan)
 from app.composer.theory import NOTE_NAMES, Key, chord, split_roman
+from app.dsp.presets import PRESET_META
 
 # Structural energy of each section name, before the brief's energy scales it.
 _BASE_ENERGY = {"intro": 0.3, "outro": 0.3, "break": 0.4, "bridge": 0.45, "develop": 0.5,
@@ -157,10 +158,37 @@ def _pick_progression(options: list[list[str]], motif, brief: SongBrief,
     return rng.choice([c for c in options if fit(c) == best])
 
 
+def _note(brief: SongBrief, text: str) -> None:
+    if text not in brief.notes:  # planning the same brief twice adds it once
+        brief.notes.append(text)
+
+
 def _pick_tracks(genre: Genre, brief: SongBrief) -> list[TrackSpec]:
-    wanted = set(brief.instruments)
-    tracks = [t for t in genre.default_tracks if t.id in wanted or t.role in wanted]
-    tracks = tracks or list(genre.default_tracks)
+    """The genre's tracks as brief.instruments asks for them.
+
+    Each entry is a track id or role of the genre (only those tracks play) or a preset name,
+    as Claude's reading of the request gives (the preset plays its role: it replaces the
+    preset of the track with that role, or adds that role's track, keeping the rest). The
+    first preset named for a role wins. Other entries are ignored with a note in the brief.
+    """
+    defaults = genre.default_tracks
+    presets: dict[str, str] = {}
+    selected: set[str] = set()
+    for name in brief.instruments:
+        if name in PRESET_META:
+            presets.setdefault(PRESET_META[name].role_hint, name)
+        elif any(name in (t.id, t.role) for t in defaults):
+            selected.add(name)
+        else:
+            _note(brief, f"instrument {name[:40]!r} ignored: not a preset or a {genre.id} track")
+    tracks = [t for t in defaults if t.id in selected or t.role in selected] or list(defaults)
+    for role, preset in presets.items():
+        index = next((i for i, t in enumerate(tracks) if t.role == role), None)
+        if index is not None:
+            tracks[index] = replace(tracks[index], preset=preset)
+        else:
+            base = next((t for t in defaults if t.role == role), TrackSpec(role, role, preset))
+            tracks.append(replace(base, preset=preset))
     needs_melody = brief.motif or genre.id != "ambient"  # ambient sings with its bells
     if needs_melody and not any(t.role in MELODIC_ROLES for t in tracks):
         tracks.append(TrackSpec("lead", "lead", _MOTIF_PRESETS.get(genre.id, "square_lead"),
