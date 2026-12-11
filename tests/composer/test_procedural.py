@@ -387,6 +387,26 @@ def test_ids_select_tracks_and_unknown_instruments_are_noted():
     assert [(t.role, t.preset) for t in plan.tracks] == [
         ("kick", "kick_lofi"), ("bass", "sub_bass"), ("pad", "warm_pad"),
         ("lead", "ks_guitar")]  # the melody lead lofi adds when no melodic track is left
-    assert brief.notes == ["instrument 'banjo' ignored: not a preset or a lofi track"]
+    assert brief.notes == ["instrument 'banjo' ignored: not a preset or one of the lofi tracks"]
     plan_procedural(brief)
     assert len(brief.notes) == 1  # planning again does not repeat the note
+
+
+@pytest.mark.parametrize("genre, preset, role", [("lofi", "clap", "clap"),
+                                                 ("dnb", "hat_open", "hat_open"),
+                                                 ("ambient", "kick_808", "kick")])
+def test_a_drum_preset_the_genre_has_no_part_for_is_noted(genre, preset, role):  # R41b
+    brief = merge_parts([BriefPart({"genre": genre, "instruments": [preset, "warm_pad"]},
+                                   "text")], 90, 1)
+    plan = plan_procedural(brief)
+    assert role not in {t.role for t in plan.tracks}
+    assert brief.notes == [f"instrument {preset!r} ignored: {genre} has no {role} part"]
+    assert any(t.preset == "warm_pad" for t in plan.tracks)  # the rest of the list still counts
+
+
+def test_a_drum_preset_of_a_part_the_genre_has_replaces_it():
+    brief = merge_parts([BriefPart({"genre": "house", "instruments": ["kick_808"]}, "text")],
+                        90, 1)
+    score = expand_plan(plan_procedural(brief), brief)
+    kick = next(t for t in score.tracks if t.spec.role == "kick")
+    assert kick.spec.preset == "kick_808" and kick.notes and brief.notes == []

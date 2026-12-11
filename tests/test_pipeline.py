@@ -16,7 +16,7 @@ from app.composer.procedural import plan_procedural
 from app.pipeline import ComposeInputs, InputError, run_pipeline
 from app.render.quality import QUALITY
 from app.render.renderer import DSPRenderer
-from tests.conftest import SR, FastFakeRenderer, drum_loop
+from tests.conftest import SR, FailingProducer, FastFakeRenderer, drum_loop
 
 KEY = "sk-ant-pipeline-secret"
 
@@ -25,21 +25,12 @@ def quiet(*_):
     pass
 
 
-class FailingProducer:
-    """Claude with a bad key: every request fails."""
-
-    def interpret(self, text, image_path, deadline_s=45):
-        raise LLMError("Claude request failed: authentication")
-
-    def produce(self, brief, kb, analysis, deadline_s=150):
-        raise LLMError("Claude request failed: authentication")
-
-
 class FakeProducer:
     """Claude that reads the request as lofi and plans with the procedural planner."""
 
     def __init__(self, interpret=None, produce=None):
         self.calls = []
+        self.deadlines = []
         self._interpret = interpret
         self._produce = produce
 
@@ -54,6 +45,7 @@ class FakeProducer:
 
     def produce(self, brief, kb, analysis, deadline_s=150):
         self.calls.append(("produce", brief.genre, analysis))
+        self.deadlines.append(deadline_s)
         if self._produce:
             return self._produce(brief, kb, analysis)
         return plan_procedural(brief, kb)
@@ -107,12 +99,15 @@ def test_pipeline_without_key(tmp_path, kb):
 def test_falls_back_when_claude_fails(tmp_path, kb, caplog):  # Review Focus 3
     caplog.set_level(logging.DEBUG)
     inputs = ComposeInputs("", 60, 1, None, None, None, "sk-bad")
+    failing = FailingProducer()
     out = run_pipeline(inputs, tmp_path, quiet, kb=kb,
-                       producer_factory=lambda key: FailingProducer(), renderer=FastFakeRenderer())
+                       producer_factory=lambda key: failing, renderer=FastFakeRenderer())
     assert out["plan_engine"] == "procedural" and "sk-bad" not in json.dumps(out)
     assert any("Claude unavailable" in n for n in out["notes"])
-    assert "Claude unavailable (authentication); used the built-in interpreter" in out["notes"]
-    assert "Claude unavailable (authentication); used the built-in composer" in out["notes"]
+    # R42: a bad key fails every request alike, so Claude is not asked to compose
+    assert failing.calls == ["interpret"]
+    assert out["notes"] == [
+        "Claude unavailable (authentication); used the built-in interpreter and composer"]
     assert inputs.api_key is None
     assert all("sk-bad" not in p.read_text() for p in tmp_path.glob("*.json"))
     assert "sk-bad" not in caplog.text
@@ -244,3 +239,46 @@ def test_inputs_repr_hides_the_key():
     inputs = ComposeInputs("x", 90, 1, None, None, Path("a.png"), KEY)
     assert KEY not in repr(inputs) and "a.png" in repr(inputs)
     assert "api_key=None" in repr(ComposeInputs("x", 90, 1, None, None, None, None))
+
+
+@pytest.mark.parametrize("category", ["schema mismatch", "max_tokens", "refusal", "bad request"])
+def test_a_content_failure_in_reading_still_lets_claude_compose(tmp_path, kb, category):  # R42
+    def unreadable(text, image):
+        raise LLMError(f"Claude request failed: {category}")
+
+    producer = FakeProducer(interpret=unreadable)
+    out = run_pipeline(ComposeInputs("house", 60, 1, None, None, None, KEY), tmp_path, quiet,
+                       kb=kb, producer_factory=factory(producer), renderer=FastFakeRenderer())
+    assert [c[0] for c in producer.calls] == ["interpret", "produce"]
+    assert out["plan_engine"] == "claude" and out["brief"]["genre"] == "house"
+    assert out["notes"] == [f"Claude unavailable ({category}); used the built-in interpreter"]
+
+
+@pytest.mark.parametrize("category", ["timeout", "credit balance", "connection", "server error"])
+def test_a_fatal_failure_in_reading_skips_composing(tmp_path, kb, category):  # R42
+    failing = FailingProducer(f"Claude request failed: {category}")
+    out = run_pipeline(ComposeInputs("house", 60, 1, None, None, None, KEY), tmp_path, quiet,
+                       kb=kb, producer_factory=lambda key: failing, renderer=FastFakeRenderer())
+    assert failing.calls == ["interpret"] and out["plan_engine"] == "procedural"
+    assert out["notes"] == [f"Claude unavailable ({category}); used the built-in interpreter "
+                            "and composer"]
+
+
+def test_composing_gets_what_is_left_of_the_claude_budget(tmp_path, kb, monkeypatch):  # R42
+    now = [0.0]
+    monkeypatch.setattr(pipeline, "_clock", lambda: now[0])
+
+    def slow_reading(seconds):
+        def read(text, image):
+            now[0] += seconds
+            return [BriefPart({"genre": "lofi"}, "text")]
+        return read
+
+    deadlines = []
+    for spent in (10.0, 200.0, 300.0):
+        producer = FakeProducer(interpret=slow_reading(spent))
+        run_pipeline(ComposeInputs("lofi", 60, 1, None, None, None, KEY), tmp_path / str(spent),
+                     quiet, kb=kb, producer_factory=factory(producer), renderer=FastFakeRenderer())
+        deadlines += producer.deadlines
+        now[0] = 0.0
+    assert deadlines == [150.0, 70.0, 0.0]

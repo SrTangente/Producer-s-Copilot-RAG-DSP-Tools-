@@ -169,18 +169,24 @@ def _pick_tracks(genre: Genre, brief: SongBrief) -> list[TrackSpec]:
     Each entry is a track id or role of the genre (only those tracks play) or a preset name,
     as Claude's reading of the request gives (the preset plays its role: it replaces the
     preset of the track with that role, or adds that role's track, keeping the rest). The
-    first preset named for a role wins. Other entries are ignored with a note in the brief.
+    first preset named for a role wins. A drum preset for a part the genre does not have
+    (no pattern would play it) and any other entry are ignored with a note in the brief.
     """
     defaults = genre.default_tracks
     presets: dict[str, str] = {}
     selected: set[str] = set()
     for name in brief.instruments:
         if name in PRESET_META:
-            presets.setdefault(PRESET_META[name].role_hint, name)
+            role = PRESET_META[name].role_hint
+            if role in DRUM_PITCHES and all(t.role != role for t in defaults):
+                _note(brief, f"instrument {name!r} ignored: {genre.id} has no {role} part")
+            else:
+                presets.setdefault(role, name)
         elif any(name in (t.id, t.role) for t in defaults):
             selected.add(name)
         else:
-            _note(brief, f"instrument {name[:40]!r} ignored: not a preset or a {genre.id} track")
+            _note(brief, f"instrument {name[:40]!r} ignored: not a preset or one of the "
+                         f"{genre.id} tracks")
     tracks = [t for t in defaults if t.id in selected or t.role in selected] or list(defaults)
     for role, preset in presets.items():
         index = next((i for i, t in enumerate(tracks) if t.role == role), None)

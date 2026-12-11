@@ -73,3 +73,23 @@ def kb():
     from app.knowledge import KnowledgeBase  # pylint: disable=import-outside-toplevel
 
     return KnowledgeBase()
+
+
+class FailingProducer:
+    """Claude with a bad key: every request fails with an authentication error."""
+
+    def __init__(self, error="Claude request failed: authentication"):
+        self.error = error
+        self.calls = []
+
+    def interpret(self, text, image_path, deadline_s=45):
+        from app.composer.agent import LLMError  # pylint: disable=C0415
+
+        self.calls.append("interpret")
+        raise LLMError(self.error)
+
+    def produce(self, brief, kb, analysis, deadline_s=150):
+        from app.composer.agent import LLMError  # pylint: disable=C0415
+
+        self.calls.append("produce")
+        raise LLMError(self.error)

@@ -2,16 +2,19 @@
 
 The box has 512 MB and a tenth of a CPU, so one worker thread runs one job at a time. A
 cleanup thread deletes finished jobs older than the TTL. Jobs live in memory and in
-`work_dir/<id>`; the directory is emptied at start, since jobs do not survive a restart.
+`work_dir/<id>`; old job directories are deleted at start, since jobs do not survive a
+restart.
 
 The visitor's API key travels only on the inputs object handed to `run`, which clears it
-when composing ends; job records, statuses and log lines never hold it.
+when composing ends; job records and statuses never hold it, and log lines redact anything
+shaped like an Anthropic key.
 """
 
 import copy
 import gc
 import logging
 import queue
+import re
 import shutil
 import threading
 import time
@@ -22,13 +25,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.pipeline import InputError
+from app.errors import InputError
 
 log = logging.getLogger(__name__)
 
 CLEANUP_EVERY_S = 300.0
 GENERIC_ERROR = "Something went wrong while composing. Please try again."
 _JOIN_TIMEOUT_S = 5.0
+_JOB_ID = re.compile(r"[0-9a-f]{32}")  # uuid4().hex
+_KEY_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_\-]+")
+_LOGGED_MESSAGE_CHARS = 300
 
 # run(inputs, out_dir, progress(stage, fraction)) -> JSON-friendly result
 Run = Callable[[Any, Path, Callable[[str, float], None]], dict]
@@ -38,8 +44,18 @@ class QueueFull(Exception):
     """Every slot (the running job and the waiting ones) is taken."""
 
 
-class JobExpired(KeyError):
+class JobExpired(Exception):
     """No such job: the id is unknown or the job was finished more than ttl_s ago."""
+
+    def __init__(self, job_id: str = ""):
+        super().__init__("expired")
+        self.job_id = job_id
+
+
+def _loggable(exc: BaseException) -> str:
+    """`Type: message`, with anything shaped like an Anthropic key redacted, cut short."""
+    message = _KEY_SHAPE.sub("sk-ant-***", str(exc))[:_LOGGED_MESSAGE_CHARS]
+    return f"{type(exc).__name__}: {message}"
 
 
 @dataclass
@@ -78,8 +94,10 @@ class JobManager:
         self._queue: queue.Queue = queue.Queue()
         self._stop = threading.Event()
 
-        shutil.rmtree(self.work_dir, ignore_errors=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
+        for child in self.work_dir.iterdir():  # jobs from before a restart; nothing else
+            if child.is_dir() and _JOB_ID.fullmatch(child.name):
+                shutil.rmtree(child, ignore_errors=True)
         self._threads = [threading.Thread(target=self._work, name="jobs-worker", daemon=True),
                          threading.Thread(target=self._clean, name="jobs-cleanup", daemon=True)]
         for thread in self._threads:
@@ -88,8 +106,11 @@ class JobManager:
     # -- public API --
 
     def submit(self, inputs: Any) -> str:
-        """Queue a job for `inputs` and return its id; raises QueueFull if there is no room."""
+        """Queue a job for `inputs` and return its id. Raises QueueFull if there is no room and
+        RuntimeError after shutdown()."""
         with self._lock:
+            if self._stop.is_set():
+                raise RuntimeError("the job manager is shut down")
             active = sum(job.state in ("queued", "running") for job in self._jobs.values())
             if active > self._max_queue:
                 raise QueueFull("The composer is busy; please try again in a few minutes.")
@@ -98,7 +119,7 @@ class JobManager:
             job.dir.mkdir(parents=True)
             self._jobs[job_id] = job
             self._waiting.append(job_id)
-        self._queue.put((job_id, inputs))
+            self._queue.put((job_id, inputs))
         return job_id
 
     def status(self, job_id: str) -> dict[str, Any]:
@@ -135,9 +156,11 @@ class JobManager:
             shutil.rmtree(job.dir, ignore_errors=True)
 
     def shutdown(self) -> None:
-        """Stop both threads (the running job, if any, is waited for up to 5 s)."""
-        self._stop.set()
-        self._queue.put(None)
+        """Stop both threads (the running job, if any, is waited for up to 5 s); later submits
+        raise RuntimeError."""
+        with self._lock:
+            self._stop.set()
+            self._queue.put(None)
         for thread in self._threads:
             thread.join(_JOIN_TIMEOUT_S)
 
@@ -182,11 +205,14 @@ class JobManager:
             result = self._run(inputs, job.dir, progress)
         except InputError as exc:
             self._finish(job, error=str(exc))
-        except Exception as exc:  # pylint: disable=broad-exception-caught  # the worker must live
-            # Type and frames only: the message (or a chained one) may echo the visitor's key.
-            log.error("job %s failed: %s\n%s", job_id, type(exc).__name__,
+        except BaseException as exc:  # pylint: disable=broad-exception-caught  # worker must live
+            with self._lock:
+                stage = job.stage
+            log.error("job %s failed at stage %s: %s\n%s", job_id, stage, _loggable(exc),
                       "".join(traceback.format_tb(exc.__traceback__)).rstrip())
             self._finish(job, error=GENERIC_ERROR)
+            if isinstance(exc, KeyboardInterrupt) and self._stop.is_set():
+                raise
         else:
             self._finish(job, result=result)
 

@@ -17,6 +17,7 @@ from app.composer.agent import ClaudeProducer, LLMError
 from app.composer.brief import BriefPart, SongBrief, merge_parts
 from app.composer.procedural import expand_plan, plan_procedural
 from app.composer.score import validate_score
+from app.errors import InputError
 from app.ingest.image import image_part
 from app.ingest.melody import melody_part
 from app.ingest.reference import reference_part
@@ -33,12 +34,15 @@ IMAGE_UNREADABLE = "image ignored: not a readable image"
 IMAGE_TOO_LARGE = "image ignored: too large"
 MELODY_NO_PITCH = "melody ignored: no clear pitch"
 _LLM_PREFIX = "Claude request failed: "
+# Failures of the connection or the account: a second request would fail the same way.
+FATAL_CATEGORIES = frozenset({"authentication", "permission", "credit balance", "timeout",
+                              "rate limit", "overloaded", "connection", "server error",
+                              "not found"})
+PRODUCE_DEADLINE_S = 150.0
+CLAUDE_BUDGET_S = 270.0  # interpret + produce, from the job's start, so the render still fits
+_clock = time.monotonic
 # Overall progress: understanding and composing take the first fifth, rendering the rest.
 _COMPOSING_AT, _RENDER_FROM, _RENDER_SPAN = 0.1, 0.2, 0.78
-
-
-class InputError(ValueError):
-    """An upload could not be used; the message names it and is safe to show the visitor."""
 
 
 @dataclass(repr=False)
@@ -76,14 +80,17 @@ def _builtin_reading(text: str, image: Path | None, notes: list[str]) -> list[Br
 
 
 def _read_text_and_image(inputs: ComposeInputs, producer: Any,
-                         notes: list[str]) -> list[BriefPart]:
-    """Claude reads the text and the image when there is a key; the built-in readers otherwise
-    or when Claude fails. An image Claude cannot take is dropped and the text read alone."""
+                         notes: list[str]) -> tuple[list[BriefPart], bool]:
+    """Brief parts from the text and the image, and whether Claude is still worth asking.
+
+    Claude reads them when there is a key; the built-in readers do otherwise or when Claude
+    fails. An image Claude cannot take is dropped and the text read alone. A failure in
+    FATAL_CATEGORIES means Claude is not asked to compose either (one note says both)."""
     image = inputs.image
     if producer is not None:
         try:
             try:
-                return producer.interpret(inputs.text, image)
+                return producer.interpret(inputs.text, image), True
             except ValueError:
                 notes.append(IMAGE_UNREADABLE)
             except LLMError as exc:
@@ -91,16 +98,21 @@ def _read_text_and_image(inputs: ComposeInputs, producer: Any,
                     raise
                 notes.append(IMAGE_TOO_LARGE)
             image = None
-            return producer.interpret(inputs.text, None)
+            return producer.interpret(inputs.text, None), True
         except LLMError as exc:
-            notes.append(f"Claude unavailable ({_category(exc)}); used the built-in interpreter")
-    return _builtin_reading(inputs.text, image, notes)
+            category = _category(exc)
+            fatal = category in FATAL_CATEGORIES
+            notes.append(f"Claude unavailable ({category}); used the built-in interpreter"
+                         + (" and composer" if fatal else ""))
+            return _builtin_reading(inputs.text, image, notes), not fatal
+    return _builtin_reading(inputs.text, image, notes), False
 
 
 def _understand(inputs: ComposeInputs, producer: Any,
-                notes: list[str]) -> tuple[list[BriefPart], dict[str, dict]]:
-    """Brief parts from every input, and what was measured in the uploads (for Claude)."""
-    parts = _read_text_and_image(inputs, producer, notes)
+                notes: list[str]) -> tuple[list[BriefPart], dict[str, dict], bool]:
+    """Brief parts from every input, what was measured in the uploads (for Claude), and
+    whether Claude should compose."""
+    parts, ask_claude = _read_text_and_image(inputs, producer, notes)
     measured: list[BriefPart] = []
     bpm_hint = None
     if inputs.reference is not None:
@@ -120,13 +132,14 @@ def _understand(inputs: ComposeInputs, producer: Any,
         else:
             measured.append(melody)
     analysis = {p.source: p.fields for p in measured + [p for p in parts if p.source == "image"]}
-    return parts + measured, analysis
+    return parts + measured, analysis, ask_claude
 
 
-def _compose(brief: SongBrief, producer: Any, kb: Any, analysis: dict) -> tuple[Any, str]:
+def _compose(brief: SongBrief, producer: Any, kb: Any, analysis: dict,
+             deadline_s: float) -> tuple[Any, str]:
     if producer is not None:
         try:
-            return producer.produce(brief, kb, analysis), "claude"
+            return producer.produce(brief, kb, analysis, deadline_s=deadline_s), "claude"
         except LLMError as exc:
             brief.notes.append(f"Claude unavailable ({_category(exc)}); used the built-in composer")
     return plan_procedural(brief, kb), "procedural"
@@ -147,6 +160,8 @@ def run_pipeline(inputs: ComposeInputs, out_dir: Path, progress: Progress, *, kb
 
     With `inputs.api_key`, Claude (`producer_factory(key)`) reads the text and image and
     plans the song; any LLMError falls back to the built-in reader or composer, with a note.
+    When reading fails for a reason a second request would share (FATAL_CATEGORIES: the
+    key, the account, the connection), Claude is not asked to compose either.
     The key is cleared from `inputs` when composing ends, even if it fails. Reference and
     melody uploads are always analysed here (the reference tempo is the melody's tempo
     hint); one that cannot be decoded raises InputError naming it. An unreadable image or
@@ -157,13 +172,14 @@ def run_pipeline(inputs: ComposeInputs, out_dir: Path, progress: Progress, *, kb
     out_dir), "report" (the renderer's), "timings" (seconds per stage and in total)}.
 
     Time: nothing here enforces the 300 s budget for a 90 s song. It is bounded by the
-    producer's own deadlines (45 s for interpret, 150 s for produce, the plan falling back
-    to the procedural planner when they run out) plus the render, whose cost is set by the
-    quality profile (RENDER_QUALITY=lite when a full render does not fit).
+    producer's own deadlines (45 s for interpret; 150 s for produce, cut so the two end by
+    CLAUDE_BUDGET_S = 270 s after the job started, the plan falling back to the procedural
+    planner when they run out) plus the render, whose cost is set by the quality profile
+    (RENDER_QUALITY=lite when a full render does not fit).
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    started = time.perf_counter()
+    started = _clock()
     timings: dict[str, float] = {}
     notes: list[str] = []
     producer = None
@@ -171,27 +187,30 @@ def run_pipeline(inputs: ComposeInputs, out_dir: Path, progress: Progress, *, kb
         progress("understanding", 0.0)
         if inputs.api_key:
             producer = producer_factory(inputs.api_key)
-        parts, analysis = _understand(inputs, producer, notes)
+        parts, analysis, ask_claude = _understand(inputs, producer, notes)
+        if not ask_claude:
+            producer = None
         brief = merge_parts(parts, inputs.duration_s, inputs.seed)
         brief.notes[:0] = notes
-        timings["understanding"] = time.perf_counter() - started
+        timings["understanding"] = _clock() - started
 
         progress("composing", _COMPOSING_AT)
-        plan, engine = _compose(brief, producer, kb, analysis)
+        deadline_s = min(PRODUCE_DEADLINE_S, CLAUDE_BUDGET_S - (_clock() - started))
+        plan, engine = _compose(brief, producer, kb, analysis, max(0.0, deadline_s))
     finally:
         inputs.api_key = None
         producer = None
     score, fixes = validate_score(expand_plan(plan, brief))
     if fixes:
         log.info("score corrected: %d fix(es)", len(fixes))
-    timings["composing"] = time.perf_counter() - started - timings["understanding"]
+    timings["composing"] = _clock() - started - timings["understanding"]
 
     renderer = renderer or DSPRenderer(current_quality())
-    rendered_from = time.perf_counter()
+    rendered_from = _clock()
     result = renderer.render(
         score, out_dir,
         lambda stage, fraction: progress(stage, _RENDER_FROM + _RENDER_SPAN * fraction))
-    timings["rendering"] = time.perf_counter() - rendered_from
+    timings["rendering"] = _clock() - rendered_from
 
     brief_dict = brief.to_dict()
     _write_json(out_dir / "score.json", score.to_dict())
@@ -205,7 +224,7 @@ def run_pipeline(inputs: ComposeInputs, out_dir: Path, progress: Progress, *, kb
              "premaster": rel(result.premaster_flac),
              "stems": {tid: rel(p) for tid, p in result.stems.items()},
              "score": "score.json", "report": "report.json", "brief": "brief.json"}
-    timings["total"] = time.perf_counter() - started
+    timings["total"] = _clock() - started
     progress("done", 1.0)
     return {"brief": brief_dict, "plan_engine": engine, "notes": list(brief.notes),
             "files": files, "report": result.report,

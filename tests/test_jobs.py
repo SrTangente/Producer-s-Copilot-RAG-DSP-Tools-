@@ -8,10 +8,10 @@ import time
 
 import pytest
 
-from app.composer.agent import LLMError
-from app.jobs import JobExpired, JobManager, QueueFull
-from app.pipeline import ComposeInputs, InputError, run_pipeline
-from tests.conftest import FastFakeRenderer
+from app.errors import InputError
+from app.jobs import GENERIC_ERROR, JobExpired, JobManager, QueueFull
+from app.pipeline import ComposeInputs, run_pipeline
+from tests.conftest import FailingProducer, FastFakeRenderer
 
 KEY = "sk-ant-xyz"
 
@@ -125,15 +125,19 @@ def test_failure_hides_the_key_and_the_traceback(tmp_path, managers, caplog):
     caplog.set_level(logging.DEBUG)
 
     def leaky_run(job_inputs, out_dir, progress):
-        raise RuntimeError(f"exploded with {job_inputs.api_key}")
+        progress("mixing", 0.75)
+        raise RuntimeError(f"exploded with {job_inputs.api_key} " + "x" * 1000)
 
     jm = managers(tmp_path, run=leaky_run)
     status = wait_done(jm, jm.submit(inputs(api_key=KEY)))
     assert status["state"] == "failed" and status["result"] is None
-    assert status["error"] == "Something went wrong while composing. Please try again."
+    assert status["error"] == GENERIC_ERROR
     assert KEY not in json.dumps(status) and "Traceback" not in json.dumps(status)
+    # R43: logged server-side with the stage and the message, the key redacted, cut short
     assert KEY not in caplog.text
-    assert "RuntimeError" in caplog.text  # still logged server-side, without the message
+    record = next(r.getMessage() for r in caplog.records if "failed" in r.getMessage())
+    assert "at stage mixing" in record and "RuntimeError: exploded with sk-ant-*** xxx" in record
+    assert "x" * 300 not in record
 
 
 def test_input_errors_reach_the_user(tmp_path, managers):
@@ -147,13 +151,6 @@ def test_input_errors_reach_the_user(tmp_path, managers):
 
 def test_claude_failure_through_the_queue(tmp_path, managers, kb, caplog):  # Review Focus 3
     caplog.set_level(logging.DEBUG)
-
-    class FailingProducer:
-        def interpret(self, *_args, **_kwargs):
-            raise LLMError("Claude request failed: authentication")
-
-        def produce(self, *_args, **_kwargs):
-            raise LLMError("Claude request failed: authentication")
 
     run = functools.partial(run_pipeline, kb=kb, producer_factory=lambda key: FailingProducer(),
                             renderer=FastFakeRenderer())
@@ -198,13 +195,17 @@ def test_queued_and_running_jobs_never_expire(tmp_path, managers):
 
 
 def test_the_cleanup_thread_removes_old_jobs(tmp_path, managers):
-    jm = managers(tmp_path, run=instant_run, ttl_s=0, cleanup_every_s=0.02)
+    ran = threading.Event()
+
+    def run(job_inputs, out_dir, progress):
+        ran.set()
+        return instant_run(job_inputs, out_dir, progress)
+
+    jm = managers(tmp_path, run=run, ttl_s=0, cleanup_every_s=0.02)
     jid = jm.submit(inputs())
     job_dir = tmp_path / jid
+    assert ran.wait(5)
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and (not job_dir.exists()
-                                           or not (job_dir / "result.txt").exists()):
-        time.sleep(0.005)
     while time.monotonic() < deadline and job_dir.exists():
         time.sleep(0.01)
     assert not job_dir.exists()
@@ -212,12 +213,15 @@ def test_the_cleanup_thread_removes_old_jobs(tmp_path, managers):
         jm.status(jid)
 
 
-def test_work_dir_is_cleared_at_start(tmp_path, managers):
-    stale = tmp_path / "old-job" / "mix.wav"
+def test_old_job_dirs_are_cleared_at_start(tmp_path, managers):
+    stale = tmp_path / ("0123456789abcdef" * 2) / "mix.wav"
     stale.parent.mkdir()
     stale.write_bytes(b"x")
+    (tmp_path / "keep-me").mkdir()
+    (tmp_path / "notes.txt").write_text("not a job")
     managers(tmp_path, run=instant_run)
-    assert tmp_path.is_dir() and not stale.parent.exists()
+    assert not stale.parent.exists()
+    assert (tmp_path / "keep-me").is_dir() and (tmp_path / "notes.txt").is_file()
 
 
 def test_path_stays_inside_the_job(tmp_path, managers):
@@ -240,3 +244,55 @@ def test_shutdown_stops_the_threads(tmp_path):
     assert len(threads) == 2 and all(t.daemon for t in threads)
     jm.shutdown()
     assert all(not t.is_alive() for t in threads)
+
+
+def test_a_base_exception_fails_the_job_and_the_worker_lives_on(tmp_path, managers, caplog):
+    calls = []
+
+    def exiting_run(job_inputs, out_dir, progress):
+        calls.append(1)
+        if len(calls) == 1:
+            raise SystemExit(3)
+        return {"ok": True}
+
+    jm = managers(tmp_path, run=exiting_run)
+    first = wait_done(jm, jm.submit(inputs()))
+    assert (first["state"], first["error"]) == ("failed", GENERIC_ERROR)
+    second = wait_done(jm, jm.submit(inputs()))
+    assert second["state"] == "done" and second["result"] == {"ok": True}
+    assert "SystemExit" in caplog.text
+
+
+def test_a_failed_job_keeps_its_last_stage(tmp_path, managers):
+    def failing_render(job_inputs, out_dir, progress):
+        progress("rendering:bass", 0.42)
+        raise ValueError("the score is empty: nothing to render")
+
+    jm = managers(tmp_path, run=failing_render)
+    status = wait_done(jm, jm.submit(inputs()))
+    assert (status["state"], status["stage"], status["progress"]) == (
+        "failed", "rendering:bass", 0.42)
+
+
+def test_submit_after_shutdown_is_refused(tmp_path):
+    jm = JobManager(tmp_path, run=instant_run)
+    jm.shutdown()
+    with pytest.raises(RuntimeError):
+        jm.submit(inputs())
+
+
+def test_job_expired_reads_cleanly(tmp_path, managers):
+    jm = managers(tmp_path, run=instant_run)
+    with pytest.raises(JobExpired) as info:
+        jm.status("nope")
+    assert str(info.value) == "expired"
+
+
+def test_the_job_queue_does_not_load_the_dsp():
+    import subprocess  # pylint: disable=import-outside-toplevel
+    import sys  # pylint: disable=import-outside-toplevel
+
+    code = "import sys, app.jobs; print('app.render.renderer' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True,
+                         text=True).stdout
+    assert out.strip() == "False"
