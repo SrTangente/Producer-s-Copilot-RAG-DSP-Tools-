@@ -108,8 +108,10 @@ def test_status_while_queued_running_and_done(tmp_path, managers):
     assert all(jm.status(j)["state"] == "queued" for j in rest)
     assert set(jm.status(a)) == {"id", "state", "stage", "progress", "error", "result",
                                  "position"}
+    assert jm.active() == 3  # the running job and the two waiting ones
     first.release.set()
     done = [wait_done(jm, j) for j in [a] + rest]
+    assert jm.active() == 0
     assert [d["result"]["text"] for d in done] == ["a", "b", "c"]
     assert all(d["state"] == "done" and d["progress"] == 1.0 and d["stage"] == "done"
                and d["position"] is None and d["error"] is None for d in done)

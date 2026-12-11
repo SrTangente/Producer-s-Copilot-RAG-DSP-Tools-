@@ -65,8 +65,6 @@ The button reads `render.yaml` and builds the Dockerfile on Render's free plan (
 
 The app works without any API key, using rule-based tips. To have Claude write them, add `ANTHROPIC_API_KEY` under *Environment* in Render; API usage is billed by Anthropic.
 
-Load testing: `locust -f tests/load/locustfile.py --host https://<your-app>.onrender.com` (it requests rule-based tips only, so it doesn't spend API credits).
-
 ## Limits
 
 Measurements are objective; taste isn't. Genre profiles are approximate, key detection can confuse relative major/minor, and tempo detection can land on half or double time. Use the numbers to confirm what you hear.

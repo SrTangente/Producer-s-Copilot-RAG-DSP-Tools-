@@ -111,8 +111,7 @@ class JobManager:
         with self._lock:
             if self._stop.is_set():
                 raise RuntimeError("the job manager is shut down")
-            active = sum(job.state in ("queued", "running") for job in self._jobs.values())
-            if active > self._max_queue:
+            if self._active_count() > self._max_queue:
                 raise QueueFull("The composer is busy; please try again in a few minutes.")
             job_id = uuid.uuid4().hex
             job = _Job(job_id, self.work_dir / job_id)
@@ -121,6 +120,11 @@ class JobManager:
             self._waiting.append(job_id)
             self._queue.put((job_id, inputs))
         return job_id
+
+    def active(self) -> int:
+        """How many jobs are queued or running."""
+        with self._lock:
+            return self._active_count()
 
     def status(self, job_id: str) -> dict[str, Any]:
         """{"id", "state", "stage", "progress", "error", "result", "position"}.
@@ -174,6 +178,9 @@ class JobManager:
         if job is None or self._expired(job):
             raise JobExpired(job_id)
         return job
+
+    def _active_count(self) -> int:
+        return sum(job.state in ("queued", "running") for job in self._jobs.values())
 
     def _running_count(self) -> int:
         return sum(job.state == "running" for job in self._jobs.values())
